@@ -150,11 +150,43 @@ impl Stream<'_> {
     }
 }
 
-pub fn watch(queue: &Queue, idle: Option<f64>, plan: &WatchPlan, ready: &str, defer: &str) -> Result<Watched> {
-    watch_with(queue, idle, plan, ready, defer, None, None)
+/// Where the watch reads the time and waits for its next events. A run uses the monotonic clock;
+/// a test supplies its own, so a stall verdict needs no real idle time to pass.
+pub trait Clock {
+    fn now(&mut self) -> f64;
+    fn wait(&mut self, queue: &Queue, timeout: Option<f64>) -> Result<Vec<Event>>;
 }
 
+pub struct Monotonic;
+
+impl Clock for Monotonic {
+    fn now(&mut self) -> f64 {
+        monotonic()
+    }
+
+    fn wait(&mut self, queue: &Queue, timeout: Option<f64>) -> Result<Vec<Event>> {
+        queue.wait(timeout)
+    }
+}
+
+pub fn watch(queue: &Queue, idle: Option<f64>, plan: &WatchPlan, ready: &str, defer: &str) -> Result<Watched> {
+    watch_on(&mut Monotonic, queue, idle, plan, ready, defer)
+}
+
+pub fn watch_on(
+    clock: &mut dyn Clock,
+    queue: &Queue,
+    idle: Option<f64>,
+    plan: &WatchPlan,
+    ready: &str,
+    defer: &str,
+) -> Result<Watched> {
+    watch_with(clock, queue, idle, plan, ready, defer, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn watch_with(
+    clock: &mut dyn Clock,
     queue: &Queue,
     idle: Option<f64>,
     plan: &WatchPlan,
@@ -163,7 +195,7 @@ pub(super) fn watch_with(
     stream: Option<&mut Stream<'_>>,
     job: Option<&mut Job>,
 ) -> Result<Watched> {
-    match watch_inner(queue, idle, plan, ready, defer, stream, job) {
+    match watch_inner(clock, queue, idle, plan, ready, defer, stream, job) {
         Err(Error::Interrupted(signal)) => Ok(Watched::Interrupted(signal)),
         other => other,
     }
@@ -178,7 +210,9 @@ struct Pending {
     suspend: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn watch_inner(
+    clock_source: &mut dyn Clock,
     queue: &Queue,
     idle: Option<f64>,
     plan: &WatchPlan,
@@ -212,7 +246,7 @@ fn watch_inner(
         queue.readable(fd)?;
     }
     let mut clock = match idle {
-        Some(idle) => Some(StallClock::new(monotonic(), idle)?),
+        Some(idle) => Some(StallClock::new(clock_source.now(), idle)?),
         None => None,
     };
     ready_file(ready)?;
@@ -276,8 +310,9 @@ fn watch_inner(
     };
 
     loop {
-        let timeout = clock.as_ref().map(|clock| clock.remaining(monotonic()));
-        let mut events = queue.wait(timeout)?;
+        let now = clock_source.now();
+        let timeout = clock.as_ref().map(|clock| clock.remaining(now));
+        let mut events = clock_source.wait(queue, timeout)?;
         let mut resumed = false;
         loop {
             if absorb(events, &mut pending, &sources) {
@@ -312,7 +347,7 @@ fn watch_inner(
         match outcome {
             Outcome::Exited => return Ok(Watched::Exited),
             outcome => {
-                if !clock.observe(monotonic(), matches!(outcome, Outcome::Progress), false) {
+                if !clock.observe(clock_source.now(), matches!(outcome, Outcome::Progress), false) {
                     continue;
                 }
             }
@@ -323,7 +358,7 @@ fn watch_inner(
             return Ok(Watched::Exited);
         }
         let deferred = judging_elsewhere(&mut PosixFiles, defer)?;
-        if !clock.observe(monotonic(), matches!(outcome, Outcome::Progress), deferred) {
+        if !clock.observe(clock_source.now(), matches!(outcome, Outcome::Progress), deferred) {
             continue;
         }
         return Ok(Watched::Stalled);

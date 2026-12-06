@@ -23,5 +23,6 @@ pub use process::{
 };
 pub use sources::{PosixFiles, Sources};
 pub use watch::{
-    READ_BUDGET, Registration, WatchPlan, Watched, activity, judging_elsewhere, ready_file, stall_message, watch,
+    Clock, Monotonic, READ_BUDGET, Registration, WatchPlan, Watched, activity, judging_elsewhere, ready_file,
+    stall_message, watch, watch_on,
 };
