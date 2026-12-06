@@ -79,6 +79,9 @@ pub struct Declaration {
     pub group: Option<String>,
     #[serde(default)]
     pub parallel: bool,
+    /// Run because another task requires it, the task's output is shown only if it fails.
+    #[serde(default)]
+    pub quiet: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -207,6 +210,9 @@ fn check(name: &str, declaration: &Declaration, at: &str, hooks: &Commands) -> R
     }
     if declaration.idle.is_some_and(|idle| !idle.is_finite() || idle <= 0.0) {
         return Err(setup(format!("{at}: idle is a positive number of seconds")));
+    }
+    if declaration.quiet && !declaration.guard {
+        return Err(setup(format!("{at}: quiet holds the output, but guard = false gives the task the terminal")));
     }
     if let Some(stop) = &declaration.stop {
         if stop.is_empty() {
@@ -614,6 +620,9 @@ pub fn usage(task: &Task) -> String {
     if !task.declaration.guard {
         facts.push("no stall guard".into());
     }
+    if task.declaration.quiet {
+        facts.push("when required, shows its output only if it fails".into());
+    }
     for group in &task.declaration.concurrency {
         facts.push(format!("holds {}", holding(group)));
     }
@@ -713,6 +722,9 @@ fn dry_run(order: &[(&Task, BTreeMap<String, String>)]) -> i32 {
         }
         if !declaration.guard {
             println!("  stall guard: off");
+        }
+        if declaration.quiet {
+            println!("  output: held when required, shown only if it fails");
         }
         if declaration.parallel && !declaration.requires.is_empty() {
             println!("  runs its requirements in parallel: {}", shown_requirements(&declaration.requires));
@@ -840,7 +852,7 @@ pub fn main(args: &[String]) -> i32 {
         if runner.done.contains(&run_key(&task.name, &values)) {
             continue;
         }
-        let status = runner.run(task, &values);
+        let status = runner.run(task, &values, false);
         if status != OK {
             return status;
         }
@@ -889,6 +901,8 @@ impl Reason {
 /// supervision.
 struct Out {
     ended_line: bool,
+    /// The output of a quiet task run as a requirement, kept until its status is known.
+    held: Option<Vec<u8>>,
 }
 
 impl Out {
@@ -898,19 +912,40 @@ impl Out {
         let _ = stdout.flush();
     }
 
+    /// The task's own output and its hooks' lines, which a quiet requirement holds back.
+    fn task_output(&mut self, bytes: &[u8]) {
+        match &mut self.held {
+            Some(held) => held.extend_from_slice(bytes),
+            None => self.write(bytes),
+        }
+    }
+
     fn output(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        self.write(bytes);
+        self.task_output(bytes);
         self.ended_line = bytes.ends_with(b"\n");
     }
 
     fn end_output(&mut self) {
         if !self.ended_line {
-            self.write(b"\n");
+            self.task_output(b"\n");
         }
         self.ended_line = true;
+    }
+
+    fn hold(&mut self) {
+        self.held = Some(Vec::new());
+    }
+
+    /// Ends holding: what was held is shown when the task did not pass, and dropped when it did.
+    fn release(&mut self, show: bool) {
+        if let Some(held) = self.held.take()
+            && show
+        {
+            self.write(&held);
+        }
     }
 
     fn message(&self, text: &str) {
@@ -927,8 +962,8 @@ impl Out {
         eprintln!("{task} waits: {} is held by {}", group.group, concurrency::describe(holders));
     }
 
-    fn hook(&self, line: &str) {
-        self.write(format!("{line}\n").as_bytes());
+    fn hook(&mut self, line: &str) {
+        self.task_output(format!("{line}\n").as_bytes());
     }
 
     fn ended(&self, task: &str, status: i32, reason: &Reason) {
@@ -978,7 +1013,13 @@ const DONE: &str = "CAIM_DONE";
 
 /// Copies a child caim's output line by line with its task's name in front, so the lines of tasks
 /// running together stay apart; the child's own "[task] exit=N" line already carries the name.
-fn prefixed(pipe: impl io::Read + Send + 'static, prefix: String, to_stderr: bool) -> std::thread::JoinHandle<()> {
+/// With `held`, the lines go there instead, for a quiet requirement whose status is not known yet.
+fn prefixed(
+    pipe: impl io::Read + Send + 'static,
+    prefix: String,
+    to_stderr: bool,
+    held: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = io::BufReader::new(pipe);
         let mut line = Vec::new();
@@ -991,6 +1032,10 @@ fn prefixed(pipe: impl io::Read + Send + 'static, prefix: String, to_stderr: boo
             let text = String::from_utf8_lossy(&line);
             let text = text.trim_end_matches('\n');
             let shown = if text.starts_with(&prefix) { format!("{text}\n") } else { format!("{prefix}{text}\n") };
+            if let Some(held) = &held {
+                held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend_from_slice(shown.as_bytes());
+                continue;
+            }
             let _ = if to_stderr {
                 io::stderr().lock().write_all(shown.as_bytes())
             } else {
@@ -998,6 +1043,11 @@ fn prefixed(pipe: impl io::Read + Send + 'static, prefix: String, to_stderr: boo
             };
         }
     })
+}
+
+fn last_line_of(bytes: &[u8]) -> &[u8] {
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    body.iter().rposition(|&byte| byte == b'\n').map_or(bytes, |at| &bytes[at + 1..])
 }
 
 fn ps(pid: i32, field: &str) -> Option<String> {
@@ -1032,7 +1082,7 @@ impl<'a> Runner<'a> {
             .unwrap_or_default();
         // Only this runner skips them: a caim that one of its tasks starts runs its own line.
         unsafe { std::env::remove_var(DONE) };
-        Runner { root, project, hooks, tasks, done, out: RefCell::new(Out { ended_line: true }), held }
+        Runner { root, project, hooks, tasks, done, out: RefCell::new(Out { ended_line: true, held: None }), held }
     }
 
     fn run_parallel(
@@ -1058,7 +1108,7 @@ impl<'a> Runner<'a> {
                 if pending.iter().any(|(_, _, direct)| *direct == key) || self.done.contains(&key) {
                     continue;
                 }
-                let status = self.run(required_task, &required);
+                let status = self.run(required_task, &required, true);
                 if status != OK {
                     return Err((other.name.clone(), status));
                 }
@@ -1084,12 +1134,14 @@ impl<'a> Runner<'a> {
                 }
             };
             let prefix = format!("[{}] ", other.name);
-            let stdout = child.stdout.take().map(|pipe| prefixed(pipe, prefix.clone(), false));
-            let stderr = child.stderr.take().map(|pipe| prefixed(pipe, prefix, true));
-            running.push((other.name.clone(), key.clone(), child, stdout, stderr));
+            // A quiet requirement's output waits for its status; caim's own messages on stderr do not.
+            let held = other.declaration.quiet.then(std::sync::Arc::default);
+            let stdout = child.stdout.take().map(|pipe| prefixed(pipe, prefix.clone(), false, held.clone()));
+            let stderr = child.stderr.take().map(|pipe| prefixed(pipe, prefix, true, None));
+            running.push((other.name.clone(), key.clone(), child, stdout, stderr, held));
         }
         let mut failed = None;
-        for (name, key, mut child, stdout, stderr) in running {
+        for (name, key, mut child, stdout, stderr, held) in running {
             let status = child.wait().map_or(FAILED, |status| {
                 status
                     .code()
@@ -1097,6 +1149,12 @@ impl<'a> Runner<'a> {
             });
             for reader in [stdout, stderr].into_iter().flatten() {
                 let _ = reader.join();
+            }
+            if let Some(held) = held {
+                let held = std::mem::take(&mut *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                // The child's last line is its own "[task] exit=N", shown whatever the status.
+                let shown = if status == OK { last_line_of(&held) } else { &held[..] };
+                self.out.borrow().write(shown);
             }
             self.done.insert(key);
             if status != OK && failed.is_none() {
@@ -1138,7 +1196,7 @@ impl<'a> Runner<'a> {
 
     fn call_hook(&self, hook: &str, command: &mut Command) -> i32 {
         let output = command.current_dir(&self.root).stdin(Stdio::null()).stderr(Stdio::inherit()).output();
-        let out = self.out.borrow();
+        let mut out = self.out.borrow_mut();
         match output {
             Ok(output) => {
                 for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -1157,7 +1215,9 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn run(&mut self, task: &Task, values: &BTreeMap<String, String>) -> i32 {
+    /// Runs a task to its end; `as_requirement` when another task requires it rather than the line
+    /// names it.
+    fn run(&mut self, task: &Task, values: &BTreeMap<String, String>, as_requirement: bool) -> i32 {
         let name = &task.name;
         if task.declaration.parallel
             && let Err((required, status)) = self.run_parallel(task, values)
@@ -1170,7 +1230,7 @@ impl<'a> Runner<'a> {
             let other = &tasks[&requirement.task];
             let status = match self.required(task, requirement, other, values) {
                 Ok(required) if self.done.contains(&run_key(&other.name, &required)) => continue,
-                Ok(required) => self.run(other, &required),
+                Ok(required) => self.run(other, &required, true),
                 Err((_, status)) => status,
             };
             if status != OK {
@@ -1216,20 +1276,32 @@ impl<'a> Runner<'a> {
         let before = self.held.len();
         self.held.extend(held.iter().map(|group| group.key.clone()));
         self.set_held();
-        let status = self.run_holding(task, values);
+        let status = self.run_holding(task, values, as_requirement && task.declaration.quiet);
         drop(held);
         self.held.truncate(before);
         self.set_held();
         status
     }
 
-    fn run_holding(&mut self, task: &Task, values: &BTreeMap<String, String>) -> i32 {
+    /// Runs a task that holds its groups and prints its "[task] exit=N" line. A quiet requirement's
+    /// output, its hooks' lines included, is held from its lock hook on and shown only if it fails.
+    fn run_holding(&mut self, task: &Task, values: &BTreeMap<String, String>, quiet: bool) -> i32 {
+        if quiet {
+            self.out.borrow_mut().hold();
+        }
+        let (status, reason) = self.run_hooked(task, values);
+        let mut out = self.out.borrow_mut();
+        out.release(status != OK);
+        out.ended(&task.name, status, &reason);
+        status
+    }
+
+    fn run_hooked(&mut self, task: &Task, values: &BTreeMap<String, String>) -> (i32, Reason) {
         let name = &task.name;
         if let Some(lock) = &task.declaration.lock {
             let status = self.call_hook(lock, self.hook(lock).env("CAIM_TASK", name).envs(arguments(values)));
             if status != OK {
-                self.out.borrow().ended(name, status, &Reason::Lock(lock.clone()));
-                return status;
+                return (status, Reason::Lock(lock.clone()));
             }
         }
 
@@ -1245,24 +1317,18 @@ impl<'a> Runner<'a> {
             _ => None,
         };
         if let Some((status, missing)) = missing {
-            let out = self.out.borrow();
-            out.message(&format!("{name} did not start; {missing}"));
-            out.ended(name, status, &Reason::NotStarted);
-            return status;
+            self.out.borrow().message(&format!("{name} did not start; {missing}"));
+            return (status, Reason::NotStarted);
         }
         let channel = match Channel::new() {
             Ok(channel) => channel,
             Err(error) => {
-                let out = self.out.borrow();
-                out.message(&format!("{name} did not start; {error}"));
-                out.ended(name, FAILED, &Reason::NotStarted);
-                return FAILED;
+                self.out.borrow().message(&format!("{name} did not start; {error}"));
+                return (FAILED, Reason::NotStarted);
             }
         };
         let (status, reason) = self.supervised(task, values, &channel);
-        let status = self.after(task, values, &channel, status);
-        self.out.borrow().ended(name, status, &reason);
-        status
+        (self.after(task, values, &channel, status), reason)
     }
 
     fn supervised(&self, task: &Task, values: &BTreeMap<String, String>, channel: &Channel) -> (i32, Reason) {

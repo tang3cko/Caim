@@ -23,6 +23,7 @@ run = "echo hello"
 # run = ["sh", "-c", "echo building $CAIM_ARG_PROFILE"]  # a list runs with no shell; a string goes through sh -c
 # requires = ["hello"]                   # run first, each to success; { task = "hello", args = { ... } } gives arguments
 # parallel = false                       # run requires at once
+# quiet = false                          # when required, show the output only if it fails
 # guard = true                           # stop the run when it makes no progress; false gives it the terminal
 # idle = 180                             # seconds without progress before it is stopped
 # stop = ["TERM:20", "KILL:20"]          # the stop steps

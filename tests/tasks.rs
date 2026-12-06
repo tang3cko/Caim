@@ -1456,3 +1456,62 @@ fn a_script_task_in_dry_run_and_help() {
     assert_eq!(status, 0, "{output}");
     assert!(output.contains("runs the Lua script scripts/plan.lua"), "{output}");
 }
+
+#[test]
+fn a_quiet_requirement_shows_its_output_only_when_it_fails() {
+    let project = Project::new();
+    project.task("check", "import", "description = \"i\"\nquiet = true\n", "echo importing; exit \"${FAIL:-0}\"");
+    project.task("check", "deploy", "description = \"d\"\nrequires = [\"import\"]\n", "echo deploying");
+    let (status, stdout, stderr) = split(&mut project.x(&["deploy"]));
+    assert_eq!(status, 0, "{stdout}{stderr}");
+    assert_eq!(stdout, "[import] exit=0\ndeploying\n[deploy] exit=0\n");
+
+    let (status, stdout, stderr) = split(project.x(&["deploy"]).env("FAIL", "3"));
+    assert_eq!(status, 3, "{stdout}{stderr}");
+    assert_eq!(stdout, "importing\n[import] exit=3\n[deploy] exit=3 (required task import did not pass)\n");
+
+    let (status, stdout, stderr) = split(&mut project.x(&["import"]));
+    assert_eq!(status, 0, "{stdout}{stderr}");
+    assert_eq!(stdout, "importing\n[import] exit=0\n", "named on the line, it shows its output");
+}
+
+#[test]
+fn a_quiet_parallel_requirement_shows_its_output_only_when_it_fails() {
+    let project = Project::new();
+    project.task("check", "import", "description = \"i\"\nquiet = true\n", "echo importing; exit \"${FAIL:-0}\"");
+    project.task("check", "loud", SIMPLE, "echo loud");
+    project.task(
+        "check",
+        "deploy",
+        "description = \"d\"\nrequires = [\"import\", \"loud\"]\nparallel = true\n",
+        "echo deploying",
+    );
+    let (status, stdout, stderr) = split(&mut project.x(&["deploy"]));
+    assert_eq!(status, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("[import] exit=0\n") && !stdout.contains("importing"), "{stdout}");
+    assert!(stdout.contains("[loud] loud\n"), "{stdout}");
+
+    let (status, stdout, stderr) = split(project.x(&["deploy"]).env("FAIL", "3"));
+    assert_eq!(status, 3, "{stdout}{stderr}");
+    assert!(stdout.contains("[import] importing\n[import] exit=3\n"), "{stdout}");
+}
+
+#[test]
+fn a_quiet_task_keeps_its_guard() {
+    let project = Project::new();
+    project.task("check", "shell", "description = \"s\"\nguard = false\nquiet = true\n", "true");
+    let (status, output) = project.run(&["list"]);
+    assert_eq!(status, 78, "{output}");
+    assert!(output.contains("quiet holds the output, but guard = false gives the task the terminal"), "{output}");
+}
+
+#[test]
+fn a_quiet_requirement_holds_its_lock_hooks_lines_too() {
+    let project = Project::new();
+    project.hook("ready", "echo checking the lock");
+    project.task("check", "import", "description = \"i\"\nquiet = true\nlock = \"ready\"\n", "echo importing");
+    project.task("check", "deploy", "description = \"d\"\nrequires = [\"import\"]\n", "echo deploying");
+    let (status, stdout, stderr) = split(&mut project.x(&["deploy"]));
+    assert_eq!(status, 0, "{stdout}{stderr}");
+    assert_eq!(stdout, "[import] exit=0\ndeploying\n[deploy] exit=0\n");
+}

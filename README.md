@@ -108,6 +108,7 @@ A task needs only `run`, or `script` in its place: a string goes through `sh -c`
 | `group` | The heading `list` shows the task under | none |
 | `requires` | Tasks run first, each to success: a name runs it with its defaults; `{ task = "build", args = { configuration = "Debug", clean = true } }` gives some arguments, and `{ arg = "configuration" }` as a value passes on this task's own | none |
 | `parallel` | Runs the tasks in `requires` at once, each output line prefixed with its task's name; they need the stall guard, and what they require runs first, once | `false` |
+| `quiet` | When the task runs because another requires it, its output is held and shown only if it does not succeed; its `[<task>] exit=N` line shows either way, and named on the command line it shows its output as always. It needs the stall guard | `false` |
 | `args` | Arguments: `name`, `help`, and `choices`, `default`, `required` or `flag`; the command sees them as `CAIM_ARG_<NAME>` | none |
 | `guard` | Whether the stall guard watches the run; `false` gives the command the terminal | `true` |
 | `idle` | Seconds without progress before the run is stopped | `CAIM_STALL_SECONDS`, else 180 |
