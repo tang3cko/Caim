@@ -1436,6 +1436,29 @@ fn run_and_script_are_exclusive_and_a_script_stays_inside_the_project() {
 }
 
 #[test]
+fn a_run_list_finds_its_program_on_the_tasks_path() {
+    let project = Project::new();
+    project.executable("bin/mytool", "echo found-by-path");
+    let path = format!("{}:/usr/bin:/bin", project.dir.path("bin").display());
+    project.written(&format!("\n[tasks.tool]\ngroup = \"check\"\nrun = [\"mytool\"]\nenv = {{ PATH = \"{path}\" }}\n"));
+    let (status, stdout, stderr) = split(&mut project.x(&["tool"]));
+    assert_eq!(status, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("found-by-path"), "{stdout}{stderr}");
+}
+
+#[test]
+fn a_run_list_does_not_search_caims_path_when_the_task_sets_its_own() {
+    let project = Project::new();
+    project.written(&format!(
+        "\n[tasks.tool]\ngroup = \"check\"\nrun = [\"ls\"]\nenv = {{ PATH = \"{}\" }}\n",
+        project.dir.path("empty").display()
+    ));
+    let (status, stdout, stderr) = split(&mut project.x(&["tool"]));
+    assert_eq!(status, 127, "{stdout}{stderr}");
+    assert!(stderr.contains("ls does not exist"), "{stderr}");
+}
+
+#[test]
 fn a_missing_script_does_not_start() {
     let project = Project::new();
     project.written("\n[tasks.gone]\nscript = \"scripts/gone.lua\"\n");
@@ -1514,4 +1537,31 @@ fn a_quiet_requirement_holds_its_lock_hooks_lines_too() {
     let (status, stdout, stderr) = split(&mut project.x(&["deploy"]));
     assert_eq!(status, 0, "{stdout}{stderr}");
     assert_eq!(stdout, "[import] exit=0\ndeploying\n[deploy] exit=0\n");
+}
+
+#[test]
+fn a_run_list_whose_program_on_its_path_cannot_execute_says_so() {
+    let project = Project::new();
+    project.executable("bin/mytool", "echo should-not-run");
+    fs::set_permissions(project.dir.path("bin/mytool"), fs::Permissions::from_mode(0o644)).unwrap();
+    project.written(&format!(
+        "\n[tasks.tool]\ngroup = \"check\"\nrun = [\"mytool\"]\nenv = {{ PATH = \"{}\" }}\n",
+        project.dir.path("bin").display()
+    ));
+    let (status, stdout, stderr) = split(&mut project.x(&["tool"]));
+    assert_eq!(status, 126, "{stdout}{stderr}");
+    assert!(stderr.contains("mytool is not executable"), "{stderr}");
+}
+
+#[test]
+fn a_bare_program_name_is_not_looked_up_where_caim_runs() {
+    let project = Project::new();
+    fs::write(project.dir.path("mytool"), "not a program\n").unwrap();
+    project.written(&format!(
+        "\n[tasks.tool]\ngroup = \"check\"\nrun = [\"mytool\"]\nenv = {{ PATH = \"{}\" }}\n",
+        project.dir.path("empty").display()
+    ));
+    let (status, stdout, stderr) = split(project.x(&["tool"]).current_dir(&project.dir.0));
+    assert_eq!(status, 127, "{stdout}{stderr}");
+    assert!(stderr.contains("mytool does not exist"), "{stderr}");
 }
