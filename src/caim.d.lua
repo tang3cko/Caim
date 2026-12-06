@@ -42,6 +42,8 @@ function Verdict:finish() end
 ---@class caim.RunSpec
 ---@field [integer] string The command and its arguments
 ---@field output string The file for the command's output, emptied first, which the stall guard watches
+---@field logs? string[] Logs the stall guard also watches, as a task's watch.logs
+---@field dirs? string[] Directories whose new entries the stall guard also counts, as a task's watch.dirs
 ---@field idle? number Seconds without progress before the command is stopped; the task's idle time (`CAIM_STALL_SECONDS`), else 180, by default
 ---@field steps? string[] Stop steps as `SIGNAL:SECONDS`, `{ "TERM:20", "KILL:20" }` by default
 ---@field env? table<string, string> Variables added to the environment

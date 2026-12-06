@@ -187,6 +187,58 @@ fn default_signals(command: &mut Command) {
     }
 }
 
+fn run_plan(spec: &Table) -> mlua::Result<RunPlan> {
+    let command: Vec<String> = spec.sequence_values::<String>().collect::<mlua::Result<_>>()?;
+    if command.is_empty() {
+        return Err(mlua::Error::runtime("run needs a command"));
+    }
+    let output = spec
+        .get::<Option<String>>("output")?
+        .ok_or_else(|| mlua::Error::runtime("run needs output, the file for the command's output"))?;
+    let positive = |seconds: &f64| seconds.is_finite() && *seconds > 0.0;
+    // Without one of its own, a run takes the idle time of the task running the script,
+    // which caim passes as CAIM_STALL_SECONDS, as a task's command does.
+    let idle = match (spec.get::<Option<f64>>("idle")?, std::env::var("CAIM_STALL_SECONDS")) {
+        (Some(idle), _) => Some(idle)
+            .filter(positive)
+            .ok_or_else(|| mlua::Error::runtime("run takes idle, a positive number of seconds"))?,
+        (None, Ok(text)) => text.parse::<f64>().ok().filter(positive).ok_or_else(|| {
+            mlua::Error::runtime(format!("run: CAIM_STALL_SECONDS={text:?} is not a positive number"))
+        })?,
+        (None, Err(_)) => crate::progress::STALL_SECONDS,
+    };
+    let output = absolute(&output).map_err(|error| mlua::Error::runtime(format!("run: {error}")))?;
+    // Progress sources besides the output, as a task's watch.logs and watch.dirs are.
+    let paths = |key: &str| -> mlua::Result<Vec<String>> {
+        let given = spec
+            .get::<Option<Vec<String>>>(key)
+            .map_err(|_| mlua::Error::runtime(format!("run takes {key}, a list of paths")))?;
+        given
+            .unwrap_or_default()
+            .iter()
+            .map(|path| absolute(path).map_err(|error| mlua::Error::runtime(format!("run: {key}: {error}"))))
+            .collect()
+    };
+    let mut logs = vec![output.clone()];
+    logs.extend(paths("logs")?);
+    let directories = paths("dirs")?;
+    let mut environment = Vec::new();
+    if let Some(env) = spec.get::<Option<Table>>("env")? {
+        for pair in env.pairs::<String, String>() {
+            environment.push(pair?);
+        }
+    }
+    Ok(RunPlan {
+        command,
+        output: output.clone(),
+        idle: Some(idle),
+        watch: WatchPlan { logs, directories, ..WatchPlan::default() },
+        steps: steps(spec.get("steps")?)?,
+        environment,
+        ..RunPlan::default()
+    })
+}
+
 fn steps(given: Option<Vec<String>>) -> mlua::Result<Vec<StopStep>> {
     match given {
         None => Ok(STOP_STEPS.to_vec()),
@@ -379,42 +431,10 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
     caim.set(
         "run",
         lua.create_function(move |_, spec: Table| {
-            let command: Vec<String> = spec.sequence_values::<String>().collect::<mlua::Result<_>>()?;
-            if command.is_empty() {
-                return Err(mlua::Error::runtime("run needs a command"));
-            }
-            let output = spec
-                .get::<Option<String>>("output")?
-                .ok_or_else(|| mlua::Error::runtime("run needs output, the file for the command's output"))?;
-            let positive = |seconds: &f64| seconds.is_finite() && *seconds > 0.0;
-            // Without one of its own, a run takes the idle time of the task running the script,
-            // which caim passes as CAIM_STALL_SECONDS, as a task's command does.
-            let idle = match (spec.get::<Option<f64>>("idle")?, std::env::var("CAIM_STALL_SECONDS")) {
-                (Some(idle), _) => Some(idle)
-                    .filter(positive)
-                    .ok_or_else(|| mlua::Error::runtime("run takes idle, a positive number of seconds"))?,
-                (None, Ok(text)) => text.parse::<f64>().ok().filter(positive).ok_or_else(|| {
-                    mlua::Error::runtime(format!("run: CAIM_STALL_SECONDS={text:?} is not a positive number"))
-                })?,
-                (None, Err(_)) => crate::progress::STALL_SECONDS,
-            };
-            let output = absolute(&output).map_err(|error| mlua::Error::runtime(format!("run: {error}")))?;
-            File::create(&output).map_err(|error| mlua::Error::runtime(format!("run: {output}: {error}")))?;
-            let mut environment = Vec::new();
-            if let Some(env) = spec.get::<Option<Table>>("env")? {
-                for pair in env.pairs::<String, String>() {
-                    environment.push(pair?);
-                }
-            }
-            let plan = RunPlan {
-                command,
-                output: output.clone(),
-                idle: Some(idle),
-                watch: WatchPlan { logs: vec![output], ..WatchPlan::default() },
-                steps: steps(spec.get("steps")?)?,
-                environment,
-                ..RunPlan::default()
-            };
+            let plan = run_plan(&spec)?;
+            let idle = plan.idle.unwrap_or(crate::progress::STALL_SECONDS);
+            File::create(&plan.output)
+                .map_err(|error| mlua::Error::runtime(format!("run: {}: {error}", plan.output)))?;
             // The signals stay with the queues: supervise takes them while it runs, and the
             // script's own queue still holds them after, so no TERM falls between the two.
             let ended = native::supervise(
@@ -879,6 +899,48 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
             if let Some(pid) = native::exited_pid(&event) {
                 shared.borrow_mut().processes.mark_exited(pid);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan_of(source: &str) -> mlua::Result<RunPlan> {
+        let lua = Lua::new();
+        let spec: Table = lua.load(source).eval()?;
+        run_plan(&spec)
+    }
+
+    #[test]
+    fn a_run_watches_its_output_first_then_the_logs_and_dirs_it_names() {
+        let plan = plan_of(
+            r#"return { "true", output = "/work/run.log", idle = 60,
+                        logs = { "/work/editor.log", "/work/import.log" }, dirs = { "/work/out" } }"#,
+        )
+        .unwrap();
+        assert_eq!(plan.watch.logs, vec!["/work/run.log", "/work/editor.log", "/work/import.log"]);
+        assert_eq!(plan.watch.directories, vec!["/work/out"]);
+    }
+
+    #[test]
+    fn relative_logs_and_dirs_are_made_absolute_as_output_is() {
+        let plan = plan_of(r#"return { "true", output = "run.log", idle = 60, logs = { "a.log" }, dirs = { "out" } }"#)
+            .unwrap();
+        let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        assert_eq!(plan.watch.logs, vec![format!("{here}/run.log"), format!("{here}/a.log")]);
+        assert_eq!(plan.watch.directories, vec![format!("{here}/out")]);
+    }
+
+    #[test]
+    fn logs_and_dirs_are_lists_of_paths() {
+        for source in [
+            r#"return { "true", output = "/work/run.log", idle = 60, logs = "/work/a.log" }"#,
+            r#"return { "true", output = "/work/run.log", idle = 60, dirs = { {} } }"#,
+            r#"return { "true", output = "/work/run.log", idle = 60, logs = { "" } }"#,
+        ] {
+            assert!(plan_of(source).is_err(), "{source}");
         }
     }
 }
