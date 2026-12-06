@@ -165,3 +165,147 @@ fn defer_live_and_gone() {
     assert!(!judging_elsewhere(&mut PosixFiles, &registry).unwrap());
     assert!(!judging_elsewhere(&mut PosixFiles, &dir.text("missing")).unwrap());
 }
+
+mod clocked {
+    use super::*;
+    use caim::native::{Clock, WatchPlan, Watched, watch_on};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    enum Step {
+        Advance(f64),
+        Deliver,
+    }
+
+    // The watch's time, moved only by the test. Each time the loop would wait, the clock tells the
+    // test how long the loop would wait for and takes the next step from it: advance the time with
+    // nothing heard, or hand over the events of what the test has just written.
+    struct TestClock {
+        now: f64,
+        waiting: Sender<Option<f64>>,
+        steps: Receiver<Step>,
+    }
+
+    impl Clock for TestClock {
+        fn now(&mut self) -> f64 {
+            self.now
+        }
+
+        fn wait(&mut self, queue: &Queue, timeout: Option<f64>) -> caim::error::Result<Vec<Event>> {
+            self.waiting.send(timeout).expect("the test stopped listening");
+            match self.steps.recv().expect("the test ended with the watch still waiting") {
+                Step::Advance(seconds) => {
+                    self.now += seconds;
+                    Ok(Vec::new())
+                }
+                Step::Deliver => {
+                    let events = queue.wait(Some(180.0))?;
+                    assert!(!events.is_empty(), "no event before the hang guard ran out");
+                    Ok(events)
+                }
+            }
+        }
+    }
+
+    struct Run {
+        waiting: Receiver<Option<f64>>,
+        steps: Sender<Step>,
+        watch: std::thread::JoinHandle<Watched>,
+    }
+
+    impl Run {
+        fn start(idle: f64, plan: WatchPlan) -> Run {
+            let (waiting_tx, waiting) = channel();
+            let (steps, steps_rx) = channel();
+            let watch = std::thread::spawn(move || {
+                let mut clock = TestClock { now: 0.0, waiting: waiting_tx, steps: steps_rx };
+                let queue = Queue::new().unwrap();
+                watch_on(&mut clock, &queue, Some(idle), &plan, "", "").unwrap()
+            });
+            Run { waiting, steps, watch }
+        }
+
+        // The time the loop would wait next; None once the watch has ended.
+        fn waits(&self) -> Option<Option<f64>> {
+            self.waiting.recv().ok()
+        }
+
+        fn step(&self, step: Step) {
+            self.steps.send(step).unwrap();
+        }
+
+        fn ended(self) -> Watched {
+            assert_eq!(self.waits(), None, "the watch is still waiting");
+            self.watch.join().unwrap()
+        }
+    }
+
+    fn logs(paths: &[String]) -> WatchPlan {
+        WatchPlan { logs: paths.to_vec(), ..WatchPlan::default() }
+    }
+
+    #[test]
+    fn a_silent_log_stalls_after_the_idle_time() {
+        let dir = TempDir::new();
+        let log = dir.path("run.log");
+        append(&log, b"started\n");
+        let run = Run::start(10.0, logs(&[dir.text("run.log")]));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(9.0));
+        assert_eq!(run.waits(), Some(Some(1.0)));
+        run.step(Step::Advance(1.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+
+    #[test]
+    fn a_new_kind_of_line_restarts_the_idle_time() {
+        let dir = TempDir::new();
+        let log = dir.path("run.log");
+        append(&log, b"started\n");
+        let run = Run::start(10.0, logs(&[dir.text("run.log")]));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(6.0));
+        assert_eq!(run.waits(), Some(Some(4.0)));
+        append(&log, b"compiling the core\n");
+        run.step(Step::Deliver);
+        assert_eq!(run.waits(), Some(Some(10.0)), "progress at 6 s gives 10 s from there");
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+
+    #[test]
+    fn a_line_of_a_kind_already_seen_is_not_progress() {
+        let dir = TempDir::new();
+        let log = dir.path("run.log");
+        append(&log, b"started\n");
+        let run = Run::start(10.0, logs(&[dir.text("run.log")]));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(6.0));
+        assert_eq!(run.waits(), Some(Some(4.0)));
+        append(&log, b"tick 1\n");
+        run.step(Step::Deliver);
+        assert_eq!(run.waits(), Some(Some(10.0)), "the first heartbeat is a new kind of line");
+        run.step(Step::Advance(6.0));
+        assert_eq!(run.waits(), Some(Some(4.0)));
+        append(&log, b"tick 2\n");
+        run.step(Step::Deliver);
+        assert_eq!(run.waits(), Some(Some(4.0)), "the next one leaves the idle time where it was");
+        run.step(Step::Advance(4.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+
+    #[test]
+    fn a_new_entry_in_a_declared_directory_is_progress() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path("jobs")).unwrap();
+        let plan = WatchPlan { directories: vec![dir.text("jobs")], ..WatchPlan::default() };
+        let run = Run::start(10.0, plan);
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(7.0));
+        assert_eq!(run.waits(), Some(Some(3.0)));
+        append(&dir.path("jobs/first.o"), b"\0");
+        run.step(Step::Deliver);
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+}

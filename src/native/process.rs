@@ -1,6 +1,6 @@
 use super::events::monotonic;
 use super::os::{self, Queue};
-use super::watch::{Registration, Stream, WatchPlan, Watched, stall_message, watch_with};
+use super::watch::{Monotonic, Registration, Stream, WatchPlan, Watched, stall_message, watch_with};
 use crate::error::{Error, Result};
 use crate::progress::Written;
 use std::collections::BTreeSet;
@@ -363,9 +363,16 @@ pub fn supervise(plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
         reap(pid, left)
     };
     let watched = match queue.process(pid) {
-        Ok(true) => {
-            watch_with(&queue, plan.idle, &plan.watch, &plan.ready, &plan.defer, stream.as_mut(), Some(&mut job))
-        }
+        Ok(true) => watch_with(
+            &mut Monotonic,
+            &queue,
+            plan.idle,
+            &plan.watch,
+            &plan.ready,
+            &plan.defer,
+            stream.as_mut(),
+            Some(&mut job),
+        ),
         Ok(false) => Ok(Watched::Exited),
         Err(error) => Err(error),
     };
