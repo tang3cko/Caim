@@ -140,7 +140,7 @@ function caim.stop(pid, steps) end
 ---Runs a command to its end under a stall guard. Every coroutine of the script waits while it runs.
 ---@param spec caim.RunSpec
 ---@return "exit"|"stall"|"interrupted"|"unavailable" ended
----@return integer? status The exit status, or the signal when interrupted
+---@return integer? status The exit status, or the signal when interrupted. An interrupted run ends the script after its deferred functions, and returns only inside one
 function caim.run(spec) end
 
 ---Runs the function when the script ends, last registered first, whatever ended it. It cannot wait,
