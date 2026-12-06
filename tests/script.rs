@@ -212,6 +212,17 @@ fn run_starts_its_output_empty() {
 }
 
 #[test]
+fn run_watches_logs_and_dirs_that_do_not_exist_yet() {
+    let dir = TempDir::new();
+    let source = r#"
+        local later = caim.args.dir .. "/later"
+        print(caim.run{ "true", output = caim.args.dir .. "/run.log", idle = 60,
+                        logs = { later .. "/editor.log" }, dirs = { later .. "/out" } })
+    "#;
+    assert_eq!(run(&mut script(&dir, source)), (0, "exit\t0\n".into()));
+}
+
+#[test]
 fn a_deferred_function_cleans_up_with_run() {
     let dir = TempDir::new();
     fs::create_dir(dir.path("scratch")).unwrap();
