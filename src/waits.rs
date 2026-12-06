@@ -27,6 +27,15 @@ fn process_id(text: &str) -> Result<i32> {
     Ok(value as i32)
 }
 
+/// A process group to stop. Group 1 is refused: kill(-1, ...) reaches every process the caller may
+/// signal, not a group.
+fn process_group(text: &str) -> Result<i32> {
+    match process_id(text) {
+        Ok(group) if group > 1 => Ok(group),
+        _ => Err(Error::Usage(format!("invalid process group: {text}; a group is 2 or more"))),
+    }
+}
+
 fn timeout(message: &str) -> i32 {
     eprintln!("caim: {message} when its hang guard ran out");
     STALLED
@@ -238,7 +247,7 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
             "--declared" if watching => plan.declarations = absolute(&next()?)?,
             "--output" if mode == "run" => launch.output = absolute(&next()?)?,
             "--outcome" if mode == "run" => launch.outcome = absolute(&next()?)?,
-            "--group" if mode == "stop" => group = Some(process_id(&next()?)?),
+            "--group" if mode == "stop" => group = Some(process_group(&next()?)?),
             "--step" if stopping => steps.push(stop_step(&next()?)?),
             "--ready" if watching => ready = next()?,
             "--register" if watching => registration = next()?,
@@ -308,5 +317,19 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
                 .collect::<Result<Vec<_>>>()?;
             wait_line(watches, &pids, guard)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_group_to_stop_is_two_or_more() {
+        // Group 1 would become kill(-1, ...), which reaches every process the caller may signal.
+        for text in ["1", "0", "-1", "-42"] {
+            assert!(process_group(text).is_err(), "{text}");
+        }
+        assert_eq!(process_group("4242").unwrap(), 4242);
     }
 }
