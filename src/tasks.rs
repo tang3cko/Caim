@@ -1105,15 +1105,19 @@ impl<'a> Runner<'a> {
                 let required_task = &tasks[&deeper.task];
                 let required = self.required(other, deeper, required_task, other_values)?;
                 let key = run_key(&required_task.name, &required);
-                if pending.iter().any(|(_, _, direct)| *direct == key) || self.done.contains(&key) {
+                if self.done.contains(&key) {
                     continue;
                 }
+                // Run here first, once, even when it is also one of the tasks to run at once: the
+                // caim started for the task that requires it would otherwise run it again.
                 let status = self.run(required_task, &required, true);
                 if status != OK {
                     return Err((other.name.clone(), status));
                 }
             }
         }
+        // Whatever already ran above, directly or as a requirement of what did, is not started again.
+        pending.retain(|(_, _, key)| !self.done.contains(key));
         let executable = std::env::current_exe().map_err(|_| (task.name.clone(), FAILED))?;
         let done: Vec<String> = self.done.iter().cloned().collect();
         let mut running = Vec::new();
