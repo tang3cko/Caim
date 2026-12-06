@@ -16,10 +16,12 @@ name = "caim"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "=1.1.11"
 libc = "=0.2.191"
 mlua = { version = "=0.12.3", default-features = false, features = ["lua55", "vendored"] }
 regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
+tar = { version = "=0.4.46", default-features = false }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [profile.release]

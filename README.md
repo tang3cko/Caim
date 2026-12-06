@@ -242,8 +242,14 @@ return finished and code or 1
 | `caim.lines(FILE, REGEX)` | Iterates over the lines of the file that match the regular expression, giving the line and then each capture group; a file that does not exist has none |
 | `caim.verdict()` | A collector of case verdicts, below |
 | `caim.hash{ PATH, ... }` | The `shasum -a 256` lines for the files, as `caim hash` prints them; `nil` and the reason when one cannot be read |
+| `caim.archive.extract(ARCHIVE, INTO, { mtime = "archive" })` | Unpacks a `.tar`, `.tar.gz` or `.tgz` into `INTO`, made if missing, and returns `true`; `nil` and the reason on failure, including any other extension. An entry that would land outside `INTO` (an absolute name, a `..`, a link leading out) is refused and ends the extraction. Files get the time of extraction; `{ mtime = "archive" }` keeps the archive's times |
+| `caim.archive.create(ARCHIVE, ROOT, { PATH, ... }, { mtime = SECONDS })` | Packs paths relative to `ROOT` (directories with their contents, sorted) into a `.tar`, `.tar.gz` or `.tgz`; `true`, or `nil` and the reason. Each entry has its file's own time; `{ mtime = SECONDS }` gives every entry that time and no owner, for an archive that is the same each time it is made |
 | `caim.fresh{ STAMP, ... }` | Checks files against stamps, lists of those lines as `caim hash-check` reads them: `true` and an empty list when none changed, else `false` and a list of `{ list = STAMP, path = FILE }` for each file that changed or is missing; a stamp that does not exist is stale with no `path`, and one that is not made of such lines is an error |
 | `caim.invoke(TASK, { name = value, ... })` | Runs another task of the project, as `caim TASK --name=value` would, waits for it, and returns its status. A value is a string or number, `true` gives a flag, `false` gives nothing; this task's own arguments are not passed on |
+
+`caim.archive.extract` stamps files with the time of extraction, not the archive's times as `tar` does, because a build that compares modification times would otherwise take files unpacked now for older than its outputs and use those stale outputs.
+
+`caim.archive` extracts archives a project makes into a directory it owns, and another process changing that directory while it extracts is outside what it guards, as the tar crate's own security notes say. FIFOs and hard links round-trip; a device entry is packed with its numbers and extracting one needs the privilege `mknod` asks for, else `nil` and a reason say so.
 
 `require` finds a module next to the script (`util.lua` or `util/init.lua`) and in the project's `lua/` directory, and nowhere else: not the current directory, and no compiled modules.
 

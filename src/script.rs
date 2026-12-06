@@ -533,6 +533,33 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
         })?,
     )?;
 
+    let archive = lua.create_table()?;
+    let outcome = |lua: &Lua, result: std::result::Result<(), String>| -> mlua::Result<MultiValue> {
+        Ok(match result {
+            Ok(()) => MultiValue::from_vec(vec![Value::Boolean(true)]),
+            Err(why) => MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(why)?)]),
+        })
+    };
+    archive.set(
+        "extract",
+        lua.create_function(move |lua, (file, into, options): (String, String, Option<Table>)| {
+            let keep = match options.map(|options| options.get::<Option<String>>("mtime")).transpose()?.flatten() {
+                None => false,
+                Some(mode) if mode == "archive" => true,
+                Some(mode) => return outcome(lua, Err(format!("mtime is \"archive\" or absent, not \"{mode}\""))),
+            };
+            outcome(lua, crate::archive::extract(Path::new(&file), Path::new(&into), keep))
+        })?,
+    )?;
+    archive.set(
+        "create",
+        lua.create_function(move |lua, (file, root, paths, options): (String, String, Vec<String>, Option<Table>)| {
+            let mtime = options.map(|options| options.get::<Option<u64>>("mtime")).transpose()?.flatten();
+            outcome(lua, crate::archive::create(Path::new(&file), Path::new(&root), &paths, mtime))
+        })?,
+    )?;
+    caim.set("archive", archive)?;
+
     caim.set(
         "fresh",
         lua.create_function(|lua, stamps: Vec<String>| {

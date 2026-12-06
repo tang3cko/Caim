@@ -165,6 +165,34 @@ function caim.verdict() end
 ---@return string? reason
 function caim.hash(paths) end
 
+---Archive functions; the format comes from the extension: .tar, .tar.gz or .tgz.
+---@class caim.Archive
+local Archive = {}
+
+---Unpacks an archive into a directory. Files get the time of extraction, unless
+---`{ mtime = "archive" }` keeps the archive's times. An entry that would land outside `into` is
+---refused. Returns true; nil and the reason on failure.
+---@param archive string
+---@param into string
+---@param options? { mtime?: "archive" }
+---@return boolean? ok
+---@return string? reason
+function Archive.extract(archive, into, options) end
+
+---Packs paths, relative to `root`, into an archive. Entries keep their files' times unless
+---`{ mtime = SECONDS }` stamps them all with that time, for an archive that is the same each time.
+---Returns true; nil and the reason on failure.
+---@param archive string
+---@param root string
+---@param paths string[]
+---@param options? { mtime?: integer }
+---@return boolean? ok
+---@return string? reason
+function Archive.create(archive, root, paths, options) end
+
+---@type caim.Archive
+caim.archive = Archive
+
 ---Checks files against stamps: true and an empty list when none changed, else false and a list of
 ---what is stale.
 ---@param stamps string[]

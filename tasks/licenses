@@ -15,13 +15,19 @@ echo "caim links the crates below. Each is listed with its license and the licen
 while IFS='|' read -r package license; do
   name="${package%% *}"
   version="${package#* v}"
-  for id in $(tr '()' '  ' <<< "$license"); do
-    case "$id" in OR | AND | WITH) continue ;; esac
-    if [[ "$ALLOWED" != *" $id "* ]]; then
-      echo "tasks/licenses: $name $version is under $id, which is not allowed" >&2
+  # Each AND-joined part needs one allowed id among its OR alternatives ("A/B" is an old spelling of
+  # "A OR B"), so a crate offered under MIT OR Zlib is taken under MIT.
+  while IFS= read -r part; do
+    accepted=0
+    for id in $(tr '()/' '   ' <<< "$part"); do
+      case "$id" in OR | WITH) continue ;; esac
+      [[ "$ALLOWED" == *" $id "* ]] && accepted=1
+    done
+    if [[ "$accepted" -eq 0 ]]; then
+      echo "tasks/licenses: $name $version is under $part, which is not allowed" >&2
       failed=1
     fi
-  done
+  done <<< "${license// AND /$'\n'}"
   directory="$(find "$SOURCES" -mindepth 2 -maxdepth 2 -type d -name "$name-$version" | head -n 1)"
   files=""
   if [[ -n "$directory" ]]; then

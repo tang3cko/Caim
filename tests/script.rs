@@ -223,6 +223,30 @@ fn run_watches_logs_and_dirs_that_do_not_exist_yet() {
 }
 
 #[test]
+fn archive_packs_and_unpacks_and_reports_failures_as_values() {
+    let dir = TempDir::new();
+    fs::create_dir(dir.path("src")).unwrap();
+    fs::write(dir.path("src/a.txt"), "alpha").unwrap();
+    let source = r#"
+        local dir = caim.args.dir
+        print(caim.archive.create(dir .. "/a.tar.gz", dir .. "/src", { "a.txt" }, { mtime = 86400 }))
+        print(caim.archive.extract(dir .. "/a.tar.gz", dir .. "/out"))
+        print(caim.archive.extract(dir .. "/a.tar.gz", dir .. "/kept", { mtime = "archive" }))
+        local ok, why = caim.archive.extract(dir .. "/a.zip", dir .. "/zip")
+        print(ok, why ~= nil)
+        print(pcall(caim.archive.extract, 1, {}))
+    "#;
+    let (status, output) = run(&mut script(&dir, source));
+    assert_eq!(status, 0, "{output}");
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(&lines[..4], ["true", "true", "true", "nil\ttrue"], "{output}");
+    assert!(lines[4].starts_with("false"), "{output}");
+    assert_eq!(fs::read(dir.path("out/a.txt")).unwrap(), b"alpha");
+    let kept = fs::metadata(dir.path("kept/a.txt")).unwrap().modified().unwrap();
+    assert_eq!(kept, std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400));
+}
+
+#[test]
 fn a_deferred_function_cleans_up_with_run() {
     let dir = TempDir::new();
     fs::create_dir(dir.path("scratch")).unwrap();
