@@ -3,6 +3,7 @@ pub mod completions;
 pub mod concurrency;
 pub mod digests;
 pub mod error;
+pub mod held;
 pub mod init;
 pub mod native;
 pub mod progress;

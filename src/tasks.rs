@@ -1,5 +1,6 @@
 use crate::concurrency::{self, Concurrency, Holder, Outcome};
 use crate::error::{BUSY, CANNOT_EXECUTE, CONFIG, Error, FAILED, NOT_FOUND, OK, Result, STALLED, USAGE, not_started};
+use crate::held::Held;
 use crate::native::{self, Ended, Report, RunPlan, StopStep, WatchPlan};
 use regex::Regex;
 use serde::Deserialize;
@@ -945,7 +946,7 @@ impl Reason {
 /// supervision.
 struct Out {
     ended_line: bool,
-    held: Option<Vec<u8>>,
+    held: Option<Held>,
 }
 
 impl Out {
@@ -957,7 +958,7 @@ impl Out {
 
     fn task_output(&mut self, bytes: &[u8]) {
         match &mut self.held {
-            Some(held) => held.extend_from_slice(bytes),
+            Some(held) => held.push(bytes),
             None => self.write(bytes),
         }
     }
@@ -978,14 +979,16 @@ impl Out {
     }
 
     fn hold(&mut self) {
-        self.held = Some(Vec::new());
+        self.held = Some(Held::default());
     }
 
     fn release(&mut self, show: bool) {
-        if let Some(held) = self.held.take()
+        if let Some(mut held) = self.held.take()
             && show
         {
-            self.write(&held);
+            let mut stdout = io::stdout();
+            let _ = held.write_to(&mut stdout);
+            let _ = stdout.flush();
         }
     }
 
@@ -1058,7 +1061,7 @@ fn prefixed(
     pipe: impl io::Read + Send + 'static,
     prefix: String,
     to_stderr: bool,
-    held: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    held: Option<std::sync::Arc<std::sync::Mutex<Held>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = io::BufReader::new(pipe);
@@ -1073,7 +1076,7 @@ fn prefixed(
             let text = text.trim_end_matches('\n');
             let shown = if text.starts_with(&prefix) { format!("{text}\n") } else { format!("{prefix}{text}\n") };
             if let Some(held) = &held {
-                held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend_from_slice(shown.as_bytes());
+                held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(shown.as_bytes());
                 continue;
             }
             let _ = if to_stderr {
@@ -1083,11 +1086,6 @@ fn prefixed(
             };
         }
     })
-}
-
-fn last_line_of(bytes: &[u8]) -> &[u8] {
-    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    body.iter().rposition(|&byte| byte == b'\n').map_or(bytes, |at| &bytes[at + 1..])
 }
 
 fn ps(pid: i32, field: &str) -> Option<String> {
@@ -1191,9 +1189,14 @@ impl<'a> Runner<'a> {
                 let _ = reader.join();
             }
             if let Some(held) = held {
-                let held = std::mem::take(&mut *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-                let shown = if status == OK { last_line_of(&held) } else { &held[..] };
-                self.out.borrow().write(shown);
+                let mut held = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut stdout = io::stdout();
+                let _ = if status == OK {
+                    held.last_line().and_then(|line| stdout.write_all(&line))
+                } else {
+                    held.write_to(&mut stdout)
+                };
+                let _ = stdout.flush();
             }
             self.done.insert(key);
             if status != OK && failed.is_none() {
