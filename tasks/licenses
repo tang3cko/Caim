@@ -15,8 +15,6 @@ echo "caim links the crates below. Each is listed with its license and the licen
 while IFS='|' read -r package license; do
   name="${package%% *}"
   version="${package#* v}"
-  # Each AND-joined part needs one allowed id among its OR alternatives ("A/B" is an old spelling of
-  # "A OR B"), so a crate offered under MIT OR Zlib is taken under MIT.
   while IFS= read -r part; do
     accepted=0
     for id in $(tr '()/' '   ' <<< "$part"); do

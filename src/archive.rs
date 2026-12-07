@@ -1,5 +1,3 @@
-//! `caim.archive`: tar and tar.gz archives, picked by the archive's extension.
-
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -10,7 +8,6 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Builder, EntryType, Header, HeaderMode};
 
-/// How far a chain of symbolic links is followed before it is taken for a loop.
 const MAX_LINKS: usize = 40;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -31,8 +28,6 @@ fn format_of(archive: &Path) -> Result<Format, String> {
     }
 }
 
-/// Where a path really leads, following the symbolic links on the way as the system would. A
-/// component that does not exist yet is taken as it is.
 fn resolve(path: &Path) -> Option<PathBuf> {
     let mut pending: Vec<Step> = steps(path).collect();
     pending.reverse();
@@ -54,8 +49,6 @@ fn resolve(path: &Path) -> Option<PathBuf> {
                 if links > MAX_LINKS {
                     return None;
                 }
-                // A relative target is read from the directory that holds the link, which is
-                // where `resolved` stands.
                 let mut target: Vec<Step> = steps(&target).collect();
                 target.reverse();
                 pending.extend(target);
@@ -65,7 +58,6 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// One step of a path being resolved.
 enum Step {
     Root,
     Up,
@@ -85,7 +77,6 @@ fn inside(path: &Path, into: &Path) -> bool {
     resolve(path).is_some_and(|resolved| resolved.starts_with(into))
 }
 
-/// Refuses an entry whose name, or whose link target, leads out of `into`.
 fn check(into: &Path, name: &Path, kind: EntryType, target: Option<&Path>) -> Result<(), String> {
     let shown = name.display();
     if name.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
@@ -115,8 +106,6 @@ fn open_reader(archive: &Path, format: Format) -> Result<Box<dyn Read>, String> 
     })
 }
 
-/// Unpacks `archive` into `into`. Extracted files get the time of extraction unless
-/// `keep_archive_times` asks for the archive's own.
 pub fn extract(archive: &Path, into: &Path, keep_archive_times: bool) -> Result<(), String> {
     let format = format_of(archive)?;
     let reader = open_reader(archive, format)?;
@@ -143,13 +132,11 @@ pub fn extract(archive: &Path, into: &Path, keep_archive_times: bool) -> Result<
             }
             continue;
         }
-        // unpack_in skips an entry it finds outside without an error; check() has refused those.
         if !entry.unpack_in(&into).map_err(|e| format!("{}: {e}", name.display()))? {
             return Err(format!("{}: refused, the name leaves the destination", name.display()));
         }
     }
     if keep_archive_times {
-        // Unpacking a directory's contents changes its time after the entry set it.
         for (path, seconds) in directories.iter().rev() {
             set_mtime(path, *seconds).map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -157,7 +144,6 @@ pub fn extract(archive: &Path, into: &Path, keep_archive_times: bool) -> Result<
     Ok(())
 }
 
-/// Makes a FIFO or a device node, which `unpack_in` does not. A device needs privileges.
 fn make_node(into: &Path, name: &Path, header: &Header) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let shown = name.display();
@@ -200,7 +186,6 @@ fn set_mtime(path: &Path, seconds: u64) -> std::io::Result<()> {
     }
 }
 
-/// A path given to `create`, which must stay below the root.
 fn below(path: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(path);
     if path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
@@ -209,7 +194,6 @@ fn below(path: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// What `create` has packed so far, by file, so a second name for a file becomes a link.
 type Packed = HashMap<(u64, u64), PathBuf>;
 
 fn add<W: Write>(
@@ -286,8 +270,6 @@ fn pack<W: Write>(writer: W, root: &Path, paths: &[PathBuf], mtime: Option<u64>)
     builder.into_inner().map_err(|e| e.to_string())
 }
 
-/// Packs `paths`, relative to `root`, into `archive`. With `mtime`, every entry carries that time
-/// in seconds and nothing else that varies between machines.
 pub fn create(archive: &Path, root: &Path, paths: &[String], mtime: Option<u64>) -> Result<(), String> {
     let format = format_of(archive)?;
     let paths: Vec<PathBuf> = paths.iter().map(|path| below(path)).collect::<Result<_, _>>()?;
@@ -336,7 +318,6 @@ mod tests {
         }
     }
 
-    /// One entry written byte by byte, so a name or a link target `Builder` would refuse can be tested.
     fn raw(builder: &mut tar::Builder<fs::File>, name: &str, kind: tar::EntryType, link: &str, data: &[u8]) {
         let mut header = tar::Header::new_gnu();
         let gnu = header.as_gnu_mut().unwrap();
