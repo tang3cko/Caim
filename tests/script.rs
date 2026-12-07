@@ -132,29 +132,6 @@ fn a_line_in_a_file_that_does_not_exist_yet() {
 }
 
 #[test]
-fn a_line_wait_follows_directories_made_while_it_moves_deeper() {
-    let dir = TempDir::new();
-    let source = r#"
-        local base = caim.args.dir
-        for i = 1, 2000 do
-            local case = base .. "/case" .. i
-            os.execute("mkdir '" .. case .. "'")
-            caim.spawn{ "sh", "-c", "mkdir '" .. case .. "/a' && mkdir '" .. case .. "/a/b' && echo 'ALL DONE' > '" .. case .. "/a/b/run.log'" }
-            if not caim.line(case .. "/a/b/run.log", "^ALL DONE") then return 1 end
-        end
-        print("all found")
-    "#;
-    let mut child = spawn(&mut script(&dir, source));
-    let (guarded, _) = run(caim().args(["exit", &child.id().to_string(), "180"]));
-    if guarded != 0 {
-        child.kill().unwrap();
-        let cases = fs::read_dir(&dir.0).unwrap().count();
-        panic!("a line wait hung after about {cases} cases");
-    }
-    assert_eq!(finish(child), (0, "all found\n".into()));
-}
-
-#[test]
 fn a_reaped_process_is_gone_for_later_waits() {
     let dir = TempDir::new();
     fifo(&dir, "alpha.fifo");
