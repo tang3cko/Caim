@@ -316,6 +316,9 @@ impl Target {
                 let registered = queue
                     .watch(Path::new(&anchor), true, Interest::Ancestor)
                     .map_err(|error| Error::io(format!("watch {anchor}"), error))?;
+                if Path::new(&path).exists() || nearest_directory(&path)? != anchor {
+                    return Target::new(queue, &path, pattern);
+                }
                 Ok(Target::Absent { path, pattern: pattern.to_string(), anchor, _registered: registered })
             }
             Err(error) => Err(Error::io(format!("open {path}"), error)),
