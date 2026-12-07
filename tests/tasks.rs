@@ -1519,7 +1519,6 @@ fn a_quiet_requirement_holds_its_lock_hooks_lines_too() {
 #[test]
 fn a_quiet_requirement_holds_megabytes_and_shows_them_all_when_it_fails() {
     let project = Project::new();
-    // 3 MiB in 4096 lines of 768 bytes, more than caim keeps in memory, then a failure.
     project.task(
         "check",
         "import",

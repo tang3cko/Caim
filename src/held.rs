@@ -1,11 +1,6 @@
-//! Output held back until a quiet requirement's status is known. Up to a limit it is kept in
-//! memory; past it, in a temporary file that has no name, so a requirement that prints without end
-//! does not grow caim's memory with it, and nothing is left behind when caim ends.
-
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-/// How much held output stays in memory before it moves to a file.
 pub const IN_MEMORY: usize = 1 << 20;
 
 pub struct Held {
@@ -25,8 +20,6 @@ impl Held {
         Held { memory: Vec::new(), file: None, limit }
     }
 
-    /// Adds output. When the file cannot be made or written, the output stays in memory rather
-    /// than being lost.
     pub fn push(&mut self, bytes: &[u8]) {
         if let Some(file) = &mut self.file
             && file.write_all(bytes).is_ok()
@@ -43,12 +36,10 @@ impl Held {
         }
     }
 
-    /// The bytes held in memory now.
     pub fn in_memory(&self) -> usize {
         self.memory.len()
     }
 
-    /// Writes everything held, in order.
     pub fn write_to(&mut self, out: &mut dyn Write) -> io::Result<()> {
         if let Some(file) = &mut self.file {
             file.seek(SeekFrom::Start(0))?;
@@ -58,11 +49,9 @@ impl Held {
         out.write_all(&self.memory)
     }
 
-    /// The last line held, with its newline.
     pub fn last_line(&mut self) -> io::Result<Vec<u8>> {
         let mut tail = Vec::new();
         if let Some(file) = &mut self.file {
-            // A line longer than this tail is cut to its end, which a "[task] exit=N" line never is.
             let length = file.seek(SeekFrom::End(0))?;
             let from = length.saturating_sub(64 * 1024);
             file.seek(SeekFrom::Start(from))?;
@@ -75,8 +64,6 @@ impl Held {
     }
 }
 
-/// A file in the temporary directory whose name is removed at once: only this descriptor reaches
-/// it, and the system frees it when the descriptor closes, however caim ends.
 fn unnamed_file() -> io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::FromRawFd;
