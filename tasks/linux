@@ -8,9 +8,10 @@ mkdir -p "$CACHE/target" "$CACHE/rustup"
 if ! container image inspect "$IMAGE" > /dev/null 2>&1; then
   container build --tag "$IMAGE" --file "$ROOT/tests/linux/Containerfile" "$ROOT/tests/linux"
 fi
-if [[ ! -d "$CACHE/rustup/toolchains/$RUST-aarch64-unknown-linux-gnu" ]]; then
+TOOLCHAIN="$CACHE/rustup/toolchains/$RUST-aarch64-unknown-linux-gnu"
+if [[ ! -x "$TOOLCHAIN/bin/cargo-clippy" || ! -x "$TOOLCHAIN/bin/cargo-fmt" ]]; then
   container run --rm -v "$CACHE/rustup:/rustup" "$IMAGE" sh -c \
-    "cp -R /usr/local/rustup/. /rustup/ && RUSTUP_HOME=/rustup rustup toolchain install $RUST --profile minimal -c clippy -c rustfmt"
+    "{ [ -f /rustup/settings.toml ] || cp -R /usr/local/rustup/. /rustup/; } && RUSTUP_HOME=/rustup rustup toolchain install $RUST --profile minimal -c clippy -c rustfmt"
 fi
 command="./caim ${CAIM_ARG_TASK:-test}"
 if [[ -n "${CAIM_ARG_CLIPPY:-}" ]]; then
