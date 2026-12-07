@@ -25,7 +25,6 @@ fn inotify_mask(interest: Interest) -> u32 {
     }
 }
 
-// The epoll key's top byte says what is ready; the rest is the pid or the descriptor.
 const PROCESS: u64 = 1 << 56;
 const READABLE: u64 = 2 << 56;
 const INOTIFY: u64 = 3 << 56;
@@ -48,8 +47,6 @@ fn block(signal: i32) {
     }
 }
 
-/// Unblocks what the queues blocked, first taking any of those signals still pending, so none
-/// is delivered after the queue that wanted it is gone (as an ignored one is dropped on macOS).
 pub fn restore_platform() {
     let mut before = BLOCKED_BEFORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(previous) = before.take() else { return };
@@ -71,8 +68,6 @@ pub fn restore_platform() {
 
 struct Inotify {
     fd: OwnedFd,
-    /// Each kernel watch descriptor with the tokens of the watches sharing it: the kernel gives one
-    /// descriptor per inode, however often it is watched.
     tokens: RefCell<HashMap<i32, Vec<u64>>>,
     next: RefCell<u64>,
 }
@@ -127,7 +122,6 @@ impl Queue {
         })
     }
 
-    /// Edge-triggered, as kqueue's EV_CLEAR: a descriptor reports again only on new readiness.
     fn add(&self, fd: RawFd, key: u64) -> io::Result<()> {
         let mut event = libc::epoll_event { events: (libc::EPOLLIN | libc::EPOLLET) as u32, u64: key };
         if unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) } < 0 {
@@ -228,7 +222,6 @@ impl Queue {
         Ok(())
     }
 
-    /// Must come before the child is started: a stop before it would go unreported.
     pub fn children(&self) -> Result<()> {
         self.signal(libc::SIGCHLD)
     }
@@ -286,8 +279,6 @@ impl Queue {
                     unsafe { std::ptr::read_unaligned(buffer[at..].as_ptr() as *const libc::inotify_event) };
                 at += header + event.len as usize;
                 let tokens = inotify.tokens.borrow();
-                // A lost event could be any watch's, so every watch hears of it: re-reading a source is
-                // never wrong, missing its change would be.
                 if event.mask & libc::IN_Q_OVERFLOW != 0 {
                     found.extend(tokens.values().flatten().map(|token| Event::Changed(Token(*token))));
                 } else if let Some(sharing) = tokens.get(&event.wd) {
@@ -321,7 +312,6 @@ impl Queue {
     }
 }
 
-/// The fields of a siginfo_t that waitid fills for a child, as glibc lays them out.
 #[repr(C)]
 struct ChildInfo {
     signo: i32,
@@ -358,7 +348,6 @@ pub fn stopped_or_exited(pid: i32) -> bool {
     wait_child(pid, libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT).is_some_and(|info| info.code == libc::CLD_STOPPED)
 }
 
-/// The fields of /proc/PID/stat after the command name, which may itself hold spaces.
 fn stat_fields(pid: i32) -> io::Result<Vec<String>> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let after = text.rfind(')').map_or("", |at| &text[at + 1..]);
@@ -432,7 +421,6 @@ pub fn start(plan: &RunPlan, program: &str, output: Option<RawFd>, environment: 
         if let Some(directory) = &directory {
             libc::posix_spawn_file_actions_addchdir_np(&mut files, directory.as_ptr());
         }
-        // Own process group; default dispositions and an empty mask, as this process blocks and ignores some.
         let mut every: libc::sigset_t = std::mem::zeroed();
         let mut none: libc::sigset_t = std::mem::zeroed();
         libc::sigfillset(&mut every);

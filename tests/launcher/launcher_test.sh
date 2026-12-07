@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 HOME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# Under TMPDIR, and resolved: macOS's /var and /tmp are symlinks, and caim names a project by its real path.
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/caim-launcher.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 WORK="$(cd "$WORK" && pwd -P)"
@@ -45,7 +44,7 @@ CASE=stale-source
 status 0 "$COPY/caim" --check
 cp -p "$COPY/src/lib.rs" "$WORK/lib.rs"
 printf '\n// changed\n' >> "$COPY/src/lib.rs"
-touch -r "$WORK/lib.rs" "$COPY/src/lib.rs"   # the same mtime: only the content says it changed
+touch -r "$WORK/lib.rs" "$COPY/src/lib.rs"
 status 1 "$COPY/caim" --check
 contains "missing or stale"
 cp -p "$WORK/lib.rs" "$COPY/src/lib.rs"
@@ -53,7 +52,7 @@ status 0 "$COPY/caim" --check
 pass
 
 CASE=new-source-file
-: > "$COPY/src/extra.rs"   # a file the build would see changes the fingerprint even when it is empty
+: > "$COPY/src/extra.rs"
 status 1 "$COPY/caim" --check
 rm "$COPY/src/extra.rs"
 status 0 "$COPY/caim" --check

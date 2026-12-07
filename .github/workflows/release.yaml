@@ -70,13 +70,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # No caches in a release build: a tag-making run that trusts a cache another run wrote is what cache
-      # poisoning goes after.
       - name: Set up mise
         uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           cache: false
-          # Only what a build needs.
           install_args: rust
 
       - name: Report on rustup

@@ -140,7 +140,6 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// One line of tab-separated fields, the checkout last since only a path may hold a tab.
     fn record(&self) -> String {
         let mode = match self.mode {
             Mode::Exclusive => "exclusive",
@@ -304,8 +303,6 @@ impl Group {
         open(&self.directory.join("bell")).map(|_| ())
     }
 
-    /// Announced before any lock is tried: a run killed between taking the group and writing its
-    /// record still leaves a pid for a waiting run to watch.
     fn intend(&self) -> Result<Intent> {
         let path = self.directory.join(format!("holders/.{}", std::process::id()));
         let file = open(&path)?;
@@ -366,7 +363,6 @@ impl Group {
         Ok(Some(Held { key: self.key.clone(), locks, record: Some(record), bell: self.directory.join("bell") }))
     }
 
-    /// The locked intent becomes the record by a rename, so a reader never finds a record nobody holds.
     fn sign(&self, intent: &mut Intent, task: &str, checkout: &Path) -> Result<(PathBuf, File)> {
         let pid = std::process::id();
         let path = self.directory.join(format!("holders/{pid}"));
@@ -485,7 +481,6 @@ fn wait(
         for pid in holders.iter().map(|holder| holder.pid).chain(group.intents()) {
             queue.process(pid)?;
         }
-        // Registered first, then tried again, so a release between the two is not missed.
         if let Some(held) = group.take(intent, task, checkout)? {
             return Ok(held);
         }

@@ -110,8 +110,6 @@ pub fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// One line of the child's stdout, read a byte at a time: a buffered reader would also take the
-/// lines after it and lose them when dropped, leaving the next read waiting forever.
 pub fn stdout_line(stdout: &mut ChildStdout) -> String {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];

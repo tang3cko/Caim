@@ -133,7 +133,6 @@ fn read_list(list: &str, index: usize, lines: &mut Vec<Line>) -> Result<()> {
     Ok(())
 }
 
-/// `shasum -a 256` lines for the paths, or the first one that cannot be read and why.
 pub(crate) fn stamp(paths: &[String]) -> std::result::Result<String, String> {
     let mut text = String::new();
     for (path, digest) in paths.iter().zip(hash_all(paths)) {
@@ -145,7 +144,6 @@ pub(crate) fn stamp(paths: &[String]) -> std::result::Result<String, String> {
     Ok(text)
 }
 
-/// The (list, path) pairs, by the list's position, whose file no longer has the digest the list holds.
 pub(crate) fn stale_entries(lists: &[String]) -> Result<Vec<(usize, String)>> {
     let mut lines = Vec::new();
     for (index, list) in lists.iter().enumerate() {

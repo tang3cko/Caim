@@ -7,7 +7,6 @@ fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// So that a counter, a timestamp or a padded column does not make a repeated line look new.
 pub fn line_shape(line: &[u8]) -> Vec<u8> {
     let mut shape = Vec::with_capacity(line.len());
     let mut i = 0;
@@ -49,7 +48,6 @@ impl Written {
         if bytes.is_empty() || self.binary {
             return false;
         }
-        // A binary output is progress when it appears; a growing one (a profiler capture) says no more than a repeating line.
         if !self.stream && bytes.contains(&0) {
             self.binary = true;
             return true;
@@ -57,7 +55,6 @@ impl Written {
         self.pending.extend_from_slice(bytes);
         let mut progress = false;
         let mut begin = 0;
-        // A progress display rewrites its line after a carriage return; each rewrite is a line.
         while let Some(offset) = self.pending[begin..].iter().position(|&c| c == b'\n' || c == b'\r') {
             let end = begin + offset;
             progress |= self.judge(begin, end);
@@ -78,7 +75,6 @@ impl Written {
         if shape.is_empty() || self.shapes.contains(&shape) {
             return false;
         }
-        // Starting over keeps memory bounded; a loop of a few repeated lines is caught again at once.
         if self.shapes.len() >= SHAPES_KEPT {
             self.shapes.clear();
         }

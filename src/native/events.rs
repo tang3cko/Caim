@@ -41,8 +41,6 @@ pub(super) fn ignore(signal: i32) {
     }
 }
 
-/// Puts back every signal a queue ignored as it was before: the default for a runner started
-/// normally, still ignored for one started with it ignored (a background job).
 pub fn restore_signals() {
     let mut before = BEFORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for (signal, handler) in before.drain(..) {

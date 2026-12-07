@@ -106,7 +106,6 @@ fn a_line_in_a_file_that_does_not_exist_yet() {
     fs::create_dir(dir.path("marks")).unwrap();
     fs::write(dir.path("marks/one"), "").unwrap();
     fs::write(dir.path("marks/two"), "").unwrap();
-    // The helper makes the directories one at a time, marking each, and writes the line last.
     let source = r#"
         io.stdout:setvbuf("line")
         local dir = caim.args.dir
@@ -136,7 +135,6 @@ fn a_reaped_process_is_gone_for_later_waits() {
     let dir = TempDir::new();
     fifo(&dir, "alpha.fifo");
     fs::write(dir.path("run.log"), "").unwrap();
-    // Two waiters on one process: the exit wait reaps it, and the line wait must still end.
     let source = r#"
         io.stdout:setvbuf("line")
         local dir = caim.args.dir
@@ -240,8 +238,6 @@ fn a_deferred_function_cleans_up_with_run() {
 #[test]
 fn an_error_names_the_file_and_line() {
     let dir = TempDir::new();
-    // Run from the script's directory: Lua cuts a long name down to its end, and a temporary
-    // directory's path is long enough on macOS to lose its start.
     let source = "local function fail()\n  error('boom')\nend\nfail()\n";
     let (status, output) = run(script(&dir, source).current_dir(&dir.0));
     assert_eq!(status, 125);
@@ -377,7 +373,6 @@ fn root_is_the_project_and_abs_resolves_against_the_current_directory() {
     assert_eq!(output, format!("{}\n", bare.0.display()));
 }
 
-/// Lua that starts a process ignoring TERM, which says ready and waits on NAME.fifo.
 fn blocked_child(dir: &TempDir, name: &str) -> String {
     fifo(dir, &format!("{name}.fifo"));
     format!(

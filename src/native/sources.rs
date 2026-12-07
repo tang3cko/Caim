@@ -173,7 +173,6 @@ impl Sources {
             return Ok(());
         }
         let mut source = Source::new(SourceKind::Declarations, path);
-        // Every declaration counts, including those written before the watch began.
         source.appended = Some(Appended::new(path));
         let id = self.add(queue, source)?;
         while self.service(queue, id, READ_BUDGET)?.1 {}

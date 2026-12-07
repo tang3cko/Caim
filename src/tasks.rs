@@ -94,7 +94,6 @@ pub struct Requirement {
 pub enum Given {
     Value(String),
     Flag(bool),
-    /// The requiring task's own argument of this name.
     From(String),
 }
 
@@ -281,7 +280,6 @@ fn command(root: &Path, run: &Run, at: &str, check: bool) -> Result<Vec<String>>
     Ok(command)
 }
 
-/// A script task's command is caim itself running the script, so it is supervised as any command is.
 fn task_command(root: &Path, declaration: &Declaration, at: &str) -> Result<Vec<String>> {
     match (&declaration.run, &declaration.script) {
         (Some(run), None) => command(root, run, at, false),
@@ -491,7 +489,6 @@ fn required_values(
     Ok(values)
 }
 
-/// What makes two runs of a task one run: the task and its arguments. One line, for CAIM_DONE.
 fn run_key(task: &str, values: &BTreeMap<String, String>) -> String {
     let mut key = task.to_string();
     for (name, value) in values {
@@ -589,7 +586,6 @@ fn name_tasks<'t>(tasks: &'t BTreeMap<String, Task>, args: &[String]) -> std::re
         i += 1;
         match text.as_str() {
             "--help" | "-h" => named.help = true,
-            // After a task, --dry-run is that task's own option.
             "--dry-run" if named.tasks.is_empty() => named.dry_run = true,
             _ if !text.starts_with('-') => match tasks.get(text) {
                 Some(task) => named.tasks.push((task, Vec::new())),
@@ -809,7 +805,6 @@ struct ProjectFile {
     tasks: BTreeMap<String, Declaration>,
 }
 
-/// The project's root: CAIM_ROOT, else the nearest directory at or above the current one with a caim.toml.
 pub(crate) fn root() -> Result<PathBuf> {
     if let Some(root) = std::env::var_os("CAIM_ROOT") {
         return Ok(PathBuf::from(root));
@@ -942,8 +937,6 @@ impl Reason {
     }
 }
 
-/// Writes to stdout never end the run: a reader that went away costs the output, not the
-/// supervision.
 struct Out {
     ended_line: bool,
     held: Option<Held>,
@@ -1052,11 +1045,8 @@ impl Drop for Channel {
     }
 }
 
-/// The tasks a parallel run has already run, for the caims it starts for the rest.
 const DONE: &str = "CAIM_DONE";
 
-/// Copies a child caim's output line by line with its task's name in front, so the lines of tasks
-/// running together stay apart; the child's own "[task] exit=N" line already carries the name.
 fn prefixed(
     pipe: impl io::Read + Send + 'static,
     prefix: String,
@@ -1118,7 +1108,6 @@ impl<'a> Runner<'a> {
         let done = std::env::var(DONE)
             .map(|text| text.lines().filter(|line| !line.is_empty()).map(String::from).collect())
             .unwrap_or_default();
-        // Only this runner skips them: a caim that one of its tasks starts runs its own line.
         unsafe { std::env::remove_var(DONE) };
         Runner { root, project, hooks, tasks, done, out: RefCell::new(Out { ended_line: true, held: None }), held }
     }
@@ -1206,7 +1195,6 @@ impl<'a> Runner<'a> {
         failed.map_or(Ok(()), Err)
     }
 
-    /// The arguments a requirement gets; the line's plan has already checked them.
     fn required(
         &self,
         task: &Task,
@@ -1221,7 +1209,6 @@ impl<'a> Runner<'a> {
     }
 
     fn set_held(&self) {
-        // The runner is single-threaded; what it starts inherits this environment.
         unsafe { std::env::set_var(concurrency::HELD, self.held.join("\n")) };
     }
 
@@ -1384,8 +1371,6 @@ impl<'a> Runner<'a> {
         let declared = channel.text("watch");
         let registry = channel.text("launches");
         let watchers = channel.text("watchers");
-        // A runner started under another guard registers with it; the watchers started under this
-        // run register here.
         let parent_watchers = std::env::var("CAIM_WATCHERS").unwrap_or_default();
         let mut environment: Vec<(String, String)> = vec![
             ("CAIM_DECLARED".into(), declared.clone()),

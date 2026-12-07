@@ -50,7 +50,6 @@ pub fn find(word: &str) -> Option<&'static Command> {
     BUILTIN.iter().find(|command| command.name == word || command.aliases.contains(&word))
 }
 
-/// A task cannot take a name that runs a built-in command, as a cargo alias cannot shadow one.
 pub fn reserved(name: &str) -> bool {
     find(name).is_some()
 }

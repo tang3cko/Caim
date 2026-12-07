@@ -6,7 +6,6 @@ TARGET="${1:-${CAIM_ARG_TARGET:-}}"
 ALLOWED=" MIT Apache-2.0 Unlicense Unicode-3.0 "
 SOURCES="${CARGO_HOME:-$HOME/.cargo}/registry/src"
 
-# Normal dependencies only: build and dev dependencies are not in the binary.
 crates="$(cargo tree --manifest-path "$ROOT/Cargo.toml" --locked -e normal --target "$TARGET" \
   --prefix none --format '{p}|{l}' | sed -E 's/ \((\*|proc-macro)\)//g' | grep -v '^caim ' | LC_ALL=C sort -u)"
 
@@ -28,7 +27,6 @@ while IFS='|' read -r package license; do
     files="$(find "$directory" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' \
       -o -iname 'COPYING*' -o -iname 'UNLICENSE*' -o -iname 'NOTICE*' \) | LC_ALL=C sort)"
   fi
-  # A crate published without its license file has the text kept under licenses/<crate>/.
   if [[ -z "$files" && -d "$ROOT/licenses/$name" ]]; then
     files="$(find "$ROOT/licenses/$name" -maxdepth 1 -type f | LC_ALL=C sort)"
   fi
@@ -44,7 +42,6 @@ while IFS='|' read -r package license; do
   done <<< "$files"
 done <<< "$crates"
 
-# Lua's C sources are compiled into the binary by a build script, so cargo tree does not list them.
 if grep -q '^name = "mlua-sys"$' "$ROOT/Cargo.lock"; then
   printf '\n%s\nLua 5.5: MIT\n%s\n\n' "$(printf '=%.0s' {1..80})" "$(printf '=%.0s' {1..80})"
   cat "$ROOT/licenses/lua/LICENSE"
