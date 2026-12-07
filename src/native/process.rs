@@ -60,7 +60,6 @@ fn listed(pids: &BTreeSet<i32>) -> String {
 }
 
 pub fn stop(group: i32, pids: &[i32], steps: &[StopStep], out: &mut dyn Write) -> Result<i32> {
-    // kill(-1, ...) is not a group: it reaches every process the caller may signal.
     if group == 1 {
         return Err(Error::Usage("process group 1 is not a group caim stops".into()));
     }

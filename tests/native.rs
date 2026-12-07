@@ -176,9 +176,6 @@ mod clocked {
         Deliver,
     }
 
-    // The watch's time, moved only by the test. Each time the loop would wait, the clock tells the
-    // test how long the loop would wait for and takes the next step from it: advance the time with
-    // nothing heard, or hand over the events of what the test has just written.
     struct TestClock {
         now: f64,
         waiting: Sender<Option<f64>>,
@@ -224,7 +221,6 @@ mod clocked {
             Run { waiting, steps, watch }
         }
 
-        // The time the loop would wait next; None once the watch has ended.
         fn waits(&self) -> Option<Option<f64>> {
             self.waiting.recv().ok()
         }

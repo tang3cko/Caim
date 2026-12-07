@@ -196,8 +196,6 @@ fn run_plan(spec: &Table) -> mlua::Result<RunPlan> {
         .get::<Option<String>>("output")?
         .ok_or_else(|| mlua::Error::runtime("run needs output, the file for the command's output"))?;
     let positive = |seconds: &f64| seconds.is_finite() && *seconds > 0.0;
-    // Without one of its own, a run takes the idle time of the task running the script,
-    // which caim passes as CAIM_STALL_SECONDS, as a task's command does.
     let idle = match (spec.get::<Option<f64>>("idle")?, std::env::var("CAIM_STALL_SECONDS")) {
         (Some(idle), _) => Some(idle)
             .filter(positive)
@@ -208,7 +206,6 @@ fn run_plan(spec: &Table) -> mlua::Result<RunPlan> {
         (None, Err(_)) => crate::progress::STALL_SECONDS,
     };
     let output = absolute(&output).map_err(|error| mlua::Error::runtime(format!("run: {error}")))?;
-    // Progress sources besides the output, as a task's watch.logs and watch.dirs are.
     let paths = |key: &str| -> mlua::Result<Vec<String>> {
         let given = spec
             .get::<Option<Vec<String>>>(key)
