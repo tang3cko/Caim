@@ -311,8 +311,6 @@ fn stop_steps(task: &Task) -> Vec<StopStep> {
     }
 }
 
-/// Why a list-form command cannot start, as its status and a message: a path that does not exist or
-/// cannot be executed, or a name the run's PATH does not hold as an executable file.
 fn missing_program(task: &Task, directory: &Path) -> Option<(i32, String)> {
     let Some(Run::Command(declared)) = &task.declaration.run else { return None };
     let first = declared.first()?;

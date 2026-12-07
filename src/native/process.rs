@@ -194,11 +194,6 @@ fn start(plan: &RunPlan) -> Result<(i32, Option<OwnedFd>)> {
     Ok((pid, pipe.map(|(read, _)| read)))
 }
 
-/// The file a run executes for `program`. A name with a slash is taken as it is; any other is
-/// searched for in `path`, the PATH the run's command gets, or caim's own PATH when it is given
-/// none. A relative directory in it is relative to `directory`, where the command runs. As execvp
-/// does, a search that finds the name only as files it cannot execute fails with EACCES, and one
-/// that finds nothing with ENOENT.
 pub fn resolve(program: &str, path: Option<&str>, directory: Option<&Path>) -> std::result::Result<PathBuf, i32> {
     if program.contains('/') {
         return Ok(PathBuf::from(program));

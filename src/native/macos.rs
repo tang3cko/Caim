@@ -232,7 +232,6 @@ pub fn group_members(group: i32) -> Result<Vec<i32>> {
     }
 }
 
-/// `program` is the file to execute, already resolved; the plan's command is the argument vector.
 pub fn start(plan: &RunPlan, program: &str, output: Option<RawFd>, environment: &[CString]) -> Result<i32> {
     let mut envp: Vec<*mut libc::c_char> = environment.iter().map(|entry| entry.as_ptr() as *mut _).collect();
     envp.push(std::ptr::null_mut());
