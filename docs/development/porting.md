@@ -21,7 +21,7 @@ A port adds `src/native/<os>.rs` and selects it in `src/native/mod.rs` with `#[c
 | `group_members(group)` | The members of a process group | libproc `proc_listpids` with `PROC_PGRP_ONLY` | the `/proc/*/stat` entries whose `pgrp` matches |
 | `stopped(pid)`, `stopped_or_exited(pid)` | Whether a child stopped (`waitid` with `WSTOPPED`, never reaping an exit) | `siginfo_t` fields | the `siginfo_t` fields as glibc lays them out |
 | `restore_platform()` | Undo what the queues did to the signal mask | nothing | unblock, after taking any signal still pending |
-| `start(plan, output, environment)` | Start a run's command in a process group it leads, stdin from /dev/null, stdout and stderr to the output file or the pipe, in the plan's directory, with the given environment, every signal at its default and none blocked | `posix_spawnp` with `posix_spawn_file_actions_addchdir_np` | the same (glibc 2.29 and later) |
+| `start(plan, program, output, environment)` | Start `program`, the file process.rs resolved for the run's command against its effective PATH, with the plan's command as argv, in a process group it leads, stdin from /dev/null, stdout and stderr to the output file or the pipe, in the plan's directory, with the given environment, every signal at its default and none blocked | `posix_spawn` with `posix_spawn_file_actions_addchdir_np` | the same (glibc 2.29 and later) |
 
 A signal a queue takes blocked must be unblocked for caim to stop itself with it; `process.rs` does that around its own suspension.
 
