@@ -72,11 +72,9 @@ jobs:
       - name: Cargo tests
         run: cargo test --locked
 
-      # The launcher builds offline; the step above has fetched the crates.
       - name: Launcher tests
         run: bash tests/launcher/launcher_test.sh
 
-      # The launcher step above has built the release binary.
       - name: Terminal job control tests
         run: bash tests/terminal/job_control_test.sh
 
@@ -88,7 +86,6 @@ jobs:
         checks:
           - advisories
           - bans licenses sources
-    # An advisory published today must not fail an unrelated change; bans, licenses and sources gate it.
     continue-on-error: ${{ matrix.checks == 'advisories' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -560,7 +560,6 @@ fn parallel_requirements_run_at_once_and_their_own_requirements_once() {
     let go = scratch.path("go");
     let count = scratch.path("count");
     project.task("check", "base", SIMPLE, "echo base >> \"$COUNT\"");
-    // waiter finishes only once writer has written: run one after the other, it would wait out its guard.
     project.task(
         "check",
         "waiter",
@@ -608,7 +607,6 @@ const PASSES: &str = "description = \"i\"\n\
     requires = [{ task = \"build\", args = { configuration = { arg = \"configuration\" } } }]\n\
     [[args]]\nname = \"configuration\"\nhelp = \"h\"\ndefault = \"Release\"\n";
 
-/// build, perfcheck requiring a Debug build, and install passing its own --configuration to build.
 fn building() -> Project {
     let project = Project::new();
     project.task("check", "build", BUILD, BUILD_RUN);
@@ -929,7 +927,6 @@ fn a_holder_killed_before_it_signs_frees_a_waiting_run() {
     let (ready, signal) = (fds[0], fds[1]);
     let gate = std::ffi::CString::new(group.join("gate").to_string_lossy().into_owned()).unwrap();
     let holders = std::ffi::CString::new(group.join("holders").to_string_lossy().into_owned()).unwrap();
-    // SAFETY: the child makes only async-signal-safe calls (open, flock, write, pause) before it is killed.
     let child = unsafe { libc::fork() };
     assert!(child >= 0);
     if child == 0 {
@@ -1224,8 +1221,6 @@ fn an_unguarded_task_reads_from_the_terminal() {
             .stdin(Stdio::from_raw_fd(libc::dup(slave)))
             .stdout(Stdio::from_raw_fd(libc::dup(slave)))
             .stderr(Stdio::from_raw_fd(libc::dup(slave)));
-        // Only async-signal-safe calls between fork and exec: a session of its own, with the
-        // terminal as its controlling terminal and its group in the foreground.
         std::os::unix::process::CommandExt::pre_exec(&mut command, || {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                 return Err(std::io::Error::last_os_error());

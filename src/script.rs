@@ -1,7 +1,3 @@
-//! `caim script FILE` runs a Lua script. Every wait a script makes is a coroutine yield, and one
-//! native queue serves all of them, so a script waits on several processes and log lines at once
-//! without threads, sleeps or polling.
-
 use crate::error::{Error, FAILED, Result, USAGE, missing};
 use crate::native::{self, Ended, Interest, Queue, Report, RunPlan, StopStep, Watch, WatchPlan};
 use crate::waits::{LineWatch, absolute, stop_step};
@@ -94,8 +90,6 @@ const STOP_STEPS: [StopStep; 2] =
 #[derive(Default)]
 struct Processes {
     children: BTreeMap<i32, Child>,
-    /// Exited and not yet forgotten; a PID leaves once it is reaped and nothing waits on it, so a
-    /// later process given the same PID is not taken for the one that ended.
     exited: Vec<i32>,
     reaped: Vec<i32>,
 }
@@ -115,8 +109,6 @@ impl Processes {
         }
     }
 
-    /// The status of a process that has exited, reaping it; nil for one this script did not start
-    /// or has already reaped.
     fn reap(&mut self, pid: i32) -> Result<Value> {
         let Some(mut child) = self.children.remove(&pid) else { return Ok(Value::Nil) };
         let status = child.wait().map_err(|error| Error::io("wait", error))?;
@@ -133,15 +125,11 @@ struct Shared {
     started: Vec<(u64, Function)>,
     next: u64,
     deferred: Vec<Function>,
-    /// A termination signal that reached a supervised run; the script ends with it.
     interrupted: Option<i32>,
-    /// Whether CAIM_SCRIPT_TRACE asked for each coroutine's waits on stderr.
     trace: bool,
-    /// Where in the script the latest wait was made, as file:line, when tracing.
     at: Option<String>,
 }
 
-/// The script's line that called the wait being made: the first Lua frame outside the prelude.
 fn waiting_line(lua: &Lua) -> Option<String> {
     let frame = |level| {
         lua.inspect_stack(level, |debug| (debug.source().source.map(|name| name.into_owned()), debug.current_line()))
@@ -153,7 +141,6 @@ fn waiting_line(lua: &Lua) -> Option<String> {
     })
 }
 
-/// A value as a trace line shows it: text and numbers as they are, anything else by its type.
 fn scalar(value: &Value) -> String {
     match value {
         Value::Nil => "nil".to_string(),
@@ -165,7 +152,6 @@ fn scalar(value: &Value) -> String {
     }
 }
 
-/// Values as a trace line shows them; a list, such as the pids caim.first waits on, by its items.
 fn show<'a>(values: impl Iterator<Item = &'a Value>) -> String {
     let one = |value: &Value| match value {
         Value::Table(table) if table.raw_len() > 0 => {
@@ -177,10 +163,7 @@ fn show<'a>(values: impl Iterator<Item = &'a Value>) -> String {
     values.map(one).collect::<Vec<_>>().join(" ")
 }
 
-/// The script takes the termination signals through its queue, which ignores or blocks them;
-/// a process it starts gets the default handling back.
 fn default_signals(command: &mut Command) {
-    // SAFETY: only async-signal-safe calls, between fork and exec.
     unsafe {
         command.pre_exec(|| {
             for signal in native::TERMINATION.into_iter().chain([libc::SIGTSTP, libc::SIGCHLD]) {
@@ -255,7 +238,6 @@ fn steps(given: Option<Vec<String>>) -> mlua::Result<Vec<StopStep>> {
     }
 }
 
-/// A line wait: on the file once it exists, else on the nearest directory above it that does.
 enum Target {
     Open { watch: LineWatch, _registered: Watch },
     Absent { path: String, pattern: String, anchor: String, _registered: Watch },
@@ -322,8 +304,6 @@ impl Target {
         }
     }
 
-    /// Whether a line has matched, opening the file or moving the watch deeper when it has come
-    /// closer to existing.
     fn matches(&mut self, queue: &Queue) -> Result<bool> {
         if let Target::Absent { path, pattern, anchor, .. } = self {
             let (path, pattern, anchor) = (path.clone(), pattern.clone(), anchor.clone());
@@ -439,8 +419,6 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
             let idle = plan.idle.unwrap_or(crate::progress::STALL_SECONDS);
             File::create(&plan.output)
                 .map_err(|error| mlua::Error::runtime(format!("run: {}: {error}", plan.output)))?;
-            // The signals stay with the queues: supervise takes them while it runs, and the
-            // script's own queue still holds them after, so no TERM falls between the two.
             let ended = native::supervise(
                 &plan,
                 Report {
@@ -561,8 +539,6 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
         })?,
     )?;
 
-    // Modules come from next to the script and from the project's lua/ directory, and nowhere
-    // else: not the current directory, and no compiled ones.
     let package: Table = lua.globals().get("package")?;
     let places = [directory.to_string(), format!("{}/lua", root.to_string_lossy())];
     let path: Vec<String> =
@@ -589,7 +565,6 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
                 _ => return Err(mlua::Error::runtime(format!("{key}: an argument is a string, number or boolean"))),
             };
         }
-        // The invoked task sees its own arguments, not those of the task running this script.
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("CAIM_ARG_") {
                 command.env_remove(key);
@@ -600,7 +575,6 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
         Ok(starting.borrow_mut().processes.adopt(child))
     })?;
 
-    // Only a traced script pays for looking up where each wait was made.
     let marking = shared.clone();
     let traced = shared.borrow().trace;
     let mark = if traced {
@@ -616,10 +590,6 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
     lua.load(PRELUDE).set_name("prelude").call::<()>((start_task, mark))
 }
 
-/// The name a script's errors and tracebacks give it. A leading @ makes it a file's, read as
-/// path:line, which editors and debuggers map back to the file, rather than [string "path"]:line.
-/// The path is taken from the current directory when the script is under it, since Lua cuts a
-/// name longer than about 60 bytes down to its end.
 fn chunk_name(path: &str) -> String {
     let under = std::env::current_dir().ok().and_then(|current| {
         let current = std::fs::canonicalize(current).ok()?;
@@ -649,7 +619,6 @@ fn check(paths: &[String]) -> Result<i32> {
     Ok(status)
 }
 
-/// Type definitions of the caim table for the Lua language server, as this caim installs it.
 const TYPES: &str = include_str!("caim.d.lua");
 
 pub fn dispatch(args: &[String]) -> Result<i32> {
@@ -673,7 +642,6 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
     let directory = full.rfind('/').map_or("/".to_string(), |slash| full[..slash.max(1)].to_string());
     install(&lua, &shared, &directory).map_err(lua_error)?;
     let ended = drive(&lua, &shared, main);
-    // Last registered first, whatever ended the script.
     loop {
         let Some(function) = shared.borrow_mut().deferred.pop() else { break };
         if let Err(error) = function.call::<()>(()) {
@@ -756,7 +724,6 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
                     eprintln!("caim trace: {id} ends with {}", show(output.iter()));
                 }
                 if id == 0 {
-                    // The main chunk ending ends the script, as a shell script's last line does.
                     return Ok(match output.front() {
                         Some(Value::Integer(code)) => *code as i32,
                         _ => 0,
@@ -841,7 +808,6 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
             }
         }
 
-        // Settle what can be settled without waiting: a line already written, a process gone.
         let mut index = 0;
         while index < parked.len() {
             let settled = match &mut parked[index].wait {

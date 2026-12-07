@@ -126,8 +126,6 @@ impl Stream<'_> {
         Ok((progress, self.open && total >= budget))
     }
 
-    /// Only what is buffered now: something the command left running may hold the pipe open and
-    /// keep writing.
     pub(super) fn rest(&mut self) {
         let mut available: libc::c_int = 0;
         if !self.open || unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::FIONREAD, &mut available) } < 0 {
@@ -229,7 +227,6 @@ fn watch_inner(
     if !plan.declarations.is_empty() {
         sources.declarations(queue, &plan.declarations)?;
     }
-    // A nearer watcher arriving or leaving is progress: the time it judged is not idle time here.
     let mut watchers = None;
     if !defer.is_empty() {
         fs::create_dir_all(defer).map_err(|error| Error::io(format!("create {defer}"), error))?;
@@ -317,7 +314,6 @@ fn watch_inner(
                 return Ok(Watched::Exited);
             }
             if resumed {
-                // The SIGTSTP it sent itself to stop.
                 pending.suspend = false;
             }
             let Some(job) = job.as_deref_mut() else { break };
@@ -350,7 +346,6 @@ fn watch_inner(
                 }
             }
         }
-        // Before judging idle, read every source once more, in case an event was coalesced away.
         let outcome = drain(true, &mut pending, &mut sources, &mut stream)?;
         if matches!(outcome, Outcome::Exited) {
             return Ok(Watched::Exited);

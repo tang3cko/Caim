@@ -90,7 +90,6 @@ pub fn stop(group: i32, pids: &[i32], steps: &[StopStep], out: &mut dyn Write) -
             return Ok(0);
         }
         send(step.signal, &left)?;
-        // A stopped process cannot act on the signal until it runs again (as systemd and runsv do).
         if step.signal != libc::SIGKILL && step.signal != libc::SIGCONT {
             send(libc::SIGCONT, &left)?;
         }
@@ -101,7 +100,6 @@ pub fn stop(group: i32, pids: &[i32], steps: &[StopStep], out: &mut dyn Write) -
         let mut leaving = BTreeSet::new();
         let deadline = monotonic() + step.grace;
         loop {
-            // Register first, then look, so no exit falls between; a process the kernel refuses is already leaving.
             for pid in remaining(group, pids)? {
                 if watched.contains(&pid) || leaving.contains(&pid) {
                     continue;
@@ -267,7 +265,6 @@ impl Ended {
 }
 
 fn give_terminal(group: libc::pid_t) {
-    // SAFETY: setting the foreground from the background raises SIGTTOU, which is ignored around the call.
     unsafe {
         let before = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
         libc::tcsetpgrp(0, group);
@@ -283,7 +280,6 @@ fn terminal_modes() -> Option<libc::termios> {
 fn set_terminal_modes(modes: &Option<libc::termios>) {
     if let Some(modes) = modes {
         let before = unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
-        // TCSANOW: TCSADRAIN waits for output nobody may be reading while the job is stopped.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, modes) };
         unsafe { libc::signal(libc::SIGTTOU, before) };
     }
@@ -308,7 +304,6 @@ impl Job {
         let modes = terminal_modes();
         if unsafe { libc::tcsetpgrp(0, pid) } == 0 {
             job.terminal = Some((own, modes));
-            // It may have read before it had the terminal, and been stopped for it.
             unsafe { libc::kill(-pid, libc::SIGCONT) };
         }
         job
@@ -327,15 +322,12 @@ impl Job {
 
     pub(super) fn suspend(&mut self) -> f64 {
         unsafe { libc::kill(-self.pid, libc::SIGSTOP) };
-        // Its stop is consumed here, so it is not later taken for a stop of its own.
         if os::stopped_or_exited(self.pid) {
             os::stopped(self.pid);
         }
         self.suspend_self(libc::SIGTSTP)
     }
 
-    /// Stops with SIGNAL, as the shell expects of a job. In an orphaned process group, which no
-    /// shell would continue, the kernel discards SIGTSTP, SIGTTIN and SIGTTOU and this goes on.
     fn suspend_self(&mut self, signal: i32) -> f64 {
         let began = monotonic();
         if let Some((own, modes)) = &self.terminal {
@@ -343,7 +335,6 @@ impl Job {
             give_terminal(*own);
             set_terminal_modes(modes);
         }
-        // Where the queue takes signals blocked (Linux), it must be unblocked to stop this process.
         unsafe {
             let mut only: libc::sigset_t = std::mem::zeroed();
             let mut mask: libc::sigset_t = std::mem::zeroed();
@@ -355,7 +346,6 @@ impl Job {
             libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
             libc::signal(signal, before);
         }
-        // Continued: the shell gave the terminal back when this runs in the foreground again.
         if self.terminal.is_some() && unsafe { libc::tcgetpgrp(0) } == unsafe { libc::getpgrp() } {
             set_terminal_modes(&self.command_modes);
             give_terminal(self.pid);
@@ -367,7 +357,6 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // Only from the command: when the shell has moved the terminal elsewhere, it stays there.
         if let Some((own, modes)) = self.terminal.as_ref().filter(|_| unsafe { libc::tcgetpgrp(0) } == self.pid) {
             give_terminal(*own);
             set_terminal_modes(modes);
@@ -399,7 +388,6 @@ pub fn supervise_on(clock: &mut dyn Clock, plan: &RunPlan, report: Report<'_>) -
     let mut stream = pipe.map(|fd| Stream { fd, sink: output, written: Written::stream(), open: true });
     on_start(pid);
     let end = |stops: &mut dyn Write| {
-        // A leader the stop saw leave may still be exiting, so it is waited for; one that outlived every step is not.
         let left = matches!(stop(pid, &[], &plan.steps, stops), Ok(0));
         reap(pid, left)
     };
@@ -412,7 +400,6 @@ pub fn supervise_on(clock: &mut dyn Clock, plan: &RunPlan, report: Report<'_>) -
     };
     let ended = match watched {
         Ok(Watched::Exited) => match reap(pid, true) {
-            // What the command left running in its group is left as it was, as timeout(1) does.
             Some(status) => Ended::Exit(status),
             None => Ended::Unavailable("the command could not be reaped".into(), None),
         },

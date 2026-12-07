@@ -1,4 +1,3 @@
-# "cargo": a run waiting on cargo's target/ lock prints nothing, which the stall guard would take for a hang.
 name = "caim"
 
 [tasks.fmt]

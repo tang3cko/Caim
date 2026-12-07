@@ -1,6 +1,5 @@
 use crate::error::{Error, Result, STALLED};
 
-// As grep(1) exits 1 when nothing matched.
 const PROCESS_GONE: i32 = 1;
 use crate::native::{self, Interest, Queue, RunPlan, StopStep, WatchPlan, monotonic};
 use regex::bytes::Regex;
@@ -142,7 +141,6 @@ fn wait_line(mut watches: Vec<LineWatch>, pids: &[i32], guard: Option<f64>) -> R
     }
     let deadline = guard.map(|guard| monotonic() + guard);
     loop {
-        // A final line wins even when process exit arrived in the same batch.
         for (index, watch) in watches.iter_mut().enumerate() {
             if watch.matches()? {
                 println!("match {index}");
@@ -180,7 +178,6 @@ pub fn absolute(path: &str) -> Result<String> {
         return Ok(path.to_string());
     }
     let current = std::env::current_dir().map_err(|error| Error::io("current directory", error))?;
-    // Lexically normal, as the paths the scripts declare are compared as text.
     let mut parts: Vec<String> = Vec::new();
     for part in current.to_string_lossy().split('/').chain(path.split('/')) {
         match part {

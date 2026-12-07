@@ -1,7 +1,6 @@
 use std::fmt;
 use std::io;
 
-// caim's own statuses stay clear of the 1 and 2 most commands use: sysexits(3) and timeout(1)'s.
 pub const OK: i32 = 0;
 pub const USAGE: i32 = 64;
 pub const CANT_CREATE: i32 = 73;
@@ -43,7 +42,6 @@ impl fmt::Display for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Missing paths are ordinary output races; any other I/O error must propagate.
 pub fn missing(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR))
 }

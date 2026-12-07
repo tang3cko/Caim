@@ -33,7 +33,6 @@ pub fn dispatch(args: &[String]) -> i32 {
             return USAGE;
         }
     };
-    // A shell that stops reading early is no error of ours.
     let _ = std::io::stdout().write_all(text.as_bytes());
     OK
 }

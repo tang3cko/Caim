@@ -8,7 +8,6 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// libproc's PROC_PGRP_ONLY, which the libc crate does not carry.
 const PROC_PGRP_ONLY: u32 = 2;
 
 fn vnode_flags(interest: Interest) -> u32 {
@@ -75,7 +74,6 @@ impl Queue {
         Ok(())
     }
 
-    /// False when the process has already gone: the kernel refuses to register it.
     pub fn process(&self, pid: i32) -> Result<bool> {
         match self.add(pid as usize, libc::EVFILT_PROC, libc::NOTE_EXIT) {
             Ok(()) => Ok(true),
@@ -108,7 +106,6 @@ impl Queue {
         Ok(())
     }
 
-    /// Must come before the child is started: a stop before it would go unreported.
     pub fn children(&self) -> Result<()> {
         self.signal(libc::SIGCHLD)
     }
@@ -173,7 +170,6 @@ impl Queue {
     }
 }
 
-/// A zombie still answers kill(pid, 0) but has left; only a process the kernel says is not a zombie is alive.
 pub fn alive(pid: i32) -> Result<bool> {
     let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
@@ -184,7 +180,6 @@ pub fn alive(pid: i32) -> Result<bool> {
         let error = io::Error::last_os_error();
         return match error.raw_os_error() {
             Some(libc::ESRCH) | Some(0) | None => Ok(false),
-            // A process of another user cannot be described, and is not one of ours to judge.
             Some(libc::EPERM) => Ok(true),
             _ => Err(Error::io("describe process", error)),
         };
@@ -276,7 +271,6 @@ pub fn start(plan: &RunPlan, program: &str, output: Option<RawFd>, environment: 
         if let Some(directory) = &directory {
             posix_spawn_file_actions_addchdir_np(&mut files, directory.as_ptr());
         }
-        // Own process group so one signal reaches everything it starts; default dispositions, as this process ignores some.
         let mut every: libc::sigset_t = std::mem::zeroed();
         let mut none: libc::sigset_t = std::mem::zeroed();
         libc::sigfillset(&mut every);

@@ -4,8 +4,6 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-// Lines of the reference are commented with "# ", so removing that prefix gives a valid caim.toml; prose is
-// commented with "##". tests/init.rs holds the file to that.
 const TEMPLATE: &str = r#"## The tasks of this project: `caim list` shows them, `caim <task> --help` explains one.
 ## The project's name; checkouts that share it share their concurrency groups.
 name = "{name}"
