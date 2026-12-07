@@ -45,5 +45,5 @@ What each `Interest` means, so a port can map it to its own events:
 ## Bringing a port in
 
 1. Add `src/native/<os>.rs` and its `#[cfg]` lines in `src/native/mod.rs`.
-2. Run `./caim check` on that platform. For Linux, `./caim linux --task <task>` runs a task in an Apple container, and `./caim linux --clippy` runs clippy there.
+2. Run `./caim check` on that platform.
 3. Add the platform's runner to the `test` matrix in `.github/workflows/ci.yaml`.

@@ -301,7 +301,7 @@ macOS and Linux. Everything that depends on the operating system is in `src/nati
 
 ## Development
 
-This repository is a caim project: `./caim` builds caim from these sources when they change, then runs it. [mise](https://mise.jdx.dev) supplies the tools pinned in `mise.toml`; the tests also need `expect`, `zsh`, `perl` and `shasum`, which macOS has and Debian and Ubuntu install with `apt-get install expect zsh`, and `./caim linux` needs [Apple container](https://github.com/apple/container).
+This repository is a caim project: `./caim` builds caim from these sources when they change, then runs it. [mise](https://mise.jdx.dev) supplies the tools pinned in `mise.toml`; the tests also need `expect`, `zsh`, `perl` and `shasum`, which macOS has and Debian and Ubuntu install with `apt-get install expect zsh`.
 
 ```bash
 mise install
@@ -309,7 +309,6 @@ cargo fetch --locked          # the crates, once: ./caim builds offline
 ./caim check                  # lint, test, launcher and terminal, as CI does
 ./caim fmt                    # cargo fmt
 ./caim test --filter NAME     # one test
-./caim linux --task test      # a task on Linux, in an Apple container
 ```
 
 `./caim --build` only brings the binary up to date, and `./caim --check` exits 1 when it is stale. A release is made by pushing a tag `vX.Y.Z` on main that matches `version` in `Cargo.toml`.
