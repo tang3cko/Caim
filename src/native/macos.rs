@@ -232,10 +232,12 @@ pub fn group_members(group: i32) -> Result<Vec<i32>> {
     }
 }
 
-pub fn start(plan: &RunPlan, output: Option<RawFd>, environment: &[CString]) -> Result<i32> {
+pub fn start(plan: &RunPlan, program: &str, output: Option<RawFd>, environment: &[CString]) -> Result<i32> {
     let mut envp: Vec<*mut libc::c_char> = environment.iter().map(|entry| entry.as_ptr() as *mut _).collect();
     envp.push(std::ptr::null_mut());
-    let program = plan.command.first().ok_or_else(|| Error::Usage("no command".into()))?;
+    if plan.command.is_empty() {
+        return Err(Error::Usage("no command".into()));
+    }
     let arguments = plan.command.iter().map(|argument| cstring(argument)).collect::<Result<Vec<_>>>()?;
     let mut argv: Vec<*mut libc::c_char> = arguments.iter().map(|argument| argument.as_ptr() as *mut _).collect();
     argv.push(std::ptr::null_mut());
@@ -287,7 +289,7 @@ pub fn start(plan: &RunPlan, output: Option<RawFd>, environment: &[CString]) -> 
         libc::posix_spawnattr_setsigdefault(&mut attributes, &every);
         libc::posix_spawnattr_setsigmask(&mut attributes, &none);
         let mut pid: libc::pid_t = 0;
-        let error = libc::posix_spawnp(&mut pid, program.as_ptr(), &files, &attributes, argv.as_ptr(), envp.as_ptr());
+        let error = libc::posix_spawn(&mut pid, program.as_ptr(), &files, &attributes, argv.as_ptr(), envp.as_ptr());
         libc::posix_spawn_file_actions_destroy(&mut files);
         libc::posix_spawnattr_destroy(&mut attributes);
         if error != 0 {
