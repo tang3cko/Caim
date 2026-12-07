@@ -313,13 +313,20 @@ impl Target {
                 regex::bytes::Regex::new(pattern)
                     .map_err(|error| Error::Usage(format!("invalid regular expression: {error}")))?;
                 let anchor = nearest_directory(&path)?;
-                let registered = queue
-                    .watch(Path::new(&anchor), true, Interest::Ancestor)
-                    .map_err(|error| Error::io(format!("watch {anchor}"), error))?;
-                Ok(Target::Absent { path, pattern: pattern.to_string(), anchor, _registered: registered })
+                Target::watching(queue, path, pattern, anchor)
             }
             Err(error) => Err(Error::io(format!("open {path}"), error)),
         }
+    }
+
+    fn watching(queue: &Queue, path: String, pattern: &str, anchor: String) -> Result<Target> {
+        let registered = queue
+            .watch(Path::new(&anchor), true, Interest::Ancestor)
+            .map_err(|error| Error::io(format!("watch {anchor}"), error))?;
+        if Path::new(&path).exists() || nearest_directory(&path)? != anchor {
+            return Target::new(queue, &path, pattern);
+        }
+        Ok(Target::Absent { path, pattern: pattern.to_string(), anchor, _registered: registered })
     }
 
     /// Whether a line has matched, opening the file or moving the watch deeper when it has come
@@ -915,6 +922,50 @@ mod tests {
         let lua = Lua::new();
         let spec: Table = lua.load(source).eval()?;
         run_plan(&spec)
+    }
+
+    struct Scratch(String);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let temporary = std::env::temp_dir().to_string_lossy().trim_end_matches('/').to_string();
+            let path = format!("{temporary}/caim-{name}-{}", std::process::id());
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_line_wait_opens_a_file_made_before_its_watch_was_in_place() {
+        let scratch = Scratch::new("line-opens");
+        let path = format!("{}/a/b/run.log", scratch.0);
+        let anchor = nearest_directory(&path).unwrap();
+        std::fs::create_dir_all(format!("{}/a/b", scratch.0)).unwrap();
+        std::fs::write(&path, "ALL DONE\n").unwrap();
+        let queue = Queue::new().unwrap();
+        let mut target = Target::watching(&queue, path, "^ALL DONE", anchor).unwrap();
+        assert!(matches!(target, Target::Open { .. }), "the file is there, but the wait still watches above it");
+        assert!(target.matches(&queue).unwrap());
+    }
+
+    #[test]
+    fn a_line_wait_follows_directories_made_before_its_watch_was_in_place() {
+        let scratch = Scratch::new("line-follows");
+        let path = format!("{}/a/b/run.log", scratch.0);
+        let anchor = nearest_directory(&path).unwrap();
+        std::fs::create_dir_all(format!("{}/a/b", scratch.0)).unwrap();
+        let queue = Queue::new().unwrap();
+        let mut target = Target::watching(&queue, path.clone(), "^ALL DONE", anchor).unwrap();
+        std::fs::write(&path, "ALL DONE\n").unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty(), "writing the file woke nothing");
+        assert!(target.matches(&queue).unwrap());
     }
 
     #[test]
