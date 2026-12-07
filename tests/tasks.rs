@@ -1515,3 +1515,55 @@ fn a_quiet_requirement_holds_its_lock_hooks_lines_too() {
     assert_eq!(status, 0, "{stdout}{stderr}");
     assert_eq!(stdout, "[import] exit=0\ndeploying\n[deploy] exit=0\n");
 }
+
+#[test]
+fn a_quiet_requirement_holds_megabytes_and_shows_them_all_when_it_fails() {
+    let project = Project::new();
+    // 3 MiB in 4096 lines of 768 bytes, more than caim keeps in memory, then a failure.
+    project.task(
+        "check",
+        "import",
+        "description = \"i\"\nquiet = true\n",
+        "for i in $(seq 1 4096); do printf '%0767d\\n' \"$i\"; done; exit \"${FAIL:-0}\"",
+    );
+    project.task("check", "deploy", "description = \"d\"\nrequires = [\"import\"]\n", "echo deploying");
+    let (status, stdout, stderr) = split(&mut project.x(&["deploy"]));
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, "[import] exit=0\ndeploying\n[deploy] exit=0\n");
+
+    let (status, stdout, stderr) = split(project.x(&["deploy"]).env("FAIL", "3"));
+    assert_eq!(status, 3, "{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4096 + 2, "every held line, then the two exit lines");
+    assert!(lines[..4096].iter().enumerate().all(|(i, line)| *line == format!("{:0767}", i + 1)));
+    assert_eq!(lines[4096..], ["[import] exit=3", "[deploy] exit=3 (required task import did not pass)"]);
+}
+
+#[test]
+fn a_quiet_parallel_requirement_holds_megabytes_and_shows_only_its_exit_line_when_it_passes() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "import",
+        "description = \"i\"\nquiet = true\n",
+        "for i in $(seq 1 4096); do printf '%0767d\\n' \"$i\"; done; exit \"${FAIL:-0}\"",
+    );
+    project.task("check", "loud", SIMPLE, "echo loud");
+    project.task(
+        "check",
+        "deploy",
+        "description = \"d\"\nrequires = [\"import\", \"loud\"]\nparallel = true\n",
+        "echo deploying",
+    );
+    let (status, stdout, stderr) = split(&mut project.x(&["deploy"]));
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stdout.contains("[import] exit=0\n"), "{stdout}");
+    assert!(!stdout.contains("0001"), "a held line was shown: {}", &stdout[..stdout.len().min(300)]);
+
+    let (status, stdout, stderr) = split(project.x(&["deploy"]).env("FAIL", "3"));
+    assert_eq!(status, 3, "{stderr}");
+    let held: Vec<&str> = stdout.lines().filter(|line| line.starts_with("[import] ")).collect();
+    assert_eq!(held.len(), 4096 + 1, "every held line and the exit line");
+    assert_eq!(held[0], format!("[import] {:0767}", 1));
+    assert_eq!(held[4096], "[import] exit=3");
+}
