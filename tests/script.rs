@@ -453,7 +453,7 @@ fn run_stops_a_command_that_stops_making_progress() {
     let dir = TempDir::new();
     let source = r#"
         local log = caim.args.dir .. "/run.log"
-        print(caim.run{ "sh", "-c", "echo started; exec tail -f /dev/null", output = log, idle = 1, steps = { "TERM:30", "KILL:30" } })
+        print(caim.run{ "sh", "-c", "echo started; exec tail -f /dev/null", output = log, idle = 0.05, steps = { "TERM:30", "KILL:30" } })
     "#;
     let (status, output) = run(&mut script(&dir, source));
     assert_eq!(status, 0, "{output}");

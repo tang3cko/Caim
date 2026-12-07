@@ -268,7 +268,7 @@ fn run_stops_a_silent_command() {
     let args = [
         "run",
         "--idle",
-        "1",
+        "0.05",
         "--output",
         &dir.text("out.log"),
         "--outcome",
@@ -282,7 +282,7 @@ fn run_stops_a_silent_command() {
     ];
     let (status, output) = run(caim().args(args));
     assert_eq!(status, 124, "{output}");
-    assert!(output.contains("no progress for 1 s"), "{output}");
+    assert!(output.contains("no progress for 0.05 s"), "{output}");
     assert!(output.contains("[stop] TERM to 1 process(es)"), "{output}");
     assert_eq!(fs::read_to_string(dir.path("outcome")).unwrap(), "stall status=143\n");
 }

@@ -309,3 +309,115 @@ mod clocked {
         assert_eq!(run.ended(), Watched::Stalled);
     }
 }
+
+mod supervised {
+    use super::*;
+    use caim::native::{Clock, Ended, Report, RunPlan, StopStep, WatchPlan, supervise_on};
+    use std::ffi::CString;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    enum Step {
+        Advance(f64),
+        Deliver,
+    }
+
+    // As in the clocked tests: time moves only when the test says, and a delivery hands over the
+    // kernel events of what the test has just done.
+    struct TestClock {
+        now: f64,
+        waiting: Sender<Option<f64>>,
+        steps: Receiver<Step>,
+    }
+
+    impl Clock for TestClock {
+        fn now(&mut self) -> f64 {
+            self.now
+        }
+
+        fn wait(&mut self, queue: &Queue, timeout: Option<f64>) -> caim::error::Result<Vec<Event>> {
+            self.waiting.send(timeout).expect("the test stopped listening");
+            match self.steps.recv().expect("the test ended with the run still waiting") {
+                Step::Advance(seconds) => {
+                    self.now += seconds;
+                    Ok(Vec::new())
+                }
+                Step::Deliver => {
+                    let events = queue.wait(Some(180.0))?;
+                    assert!(!events.is_empty(), "no event before the hang guard ran out");
+                    Ok(events)
+                }
+            }
+        }
+    }
+
+    // A command that writes nothing to its output and waits for a line on a fifo, with a log the
+    // test writes to beside it.
+    fn quiet_command(dir: &TempDir, logs: &[&str]) -> RunPlan {
+        let finish = CString::new(dir.text("finish.fifo")).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(finish.as_ptr(), 0o600) }, 0);
+        append(&dir.path("run.log"), b"");
+        append(&dir.path("editor.log"), b"");
+        RunPlan {
+            command: vec!["sh".into(), "-c".into(), format!("read line < '{}'", dir.text("finish.fifo"))],
+            output: dir.text("run.log"),
+            idle: Some(10.0),
+            watch: WatchPlan { logs: logs.iter().map(|name| dir.text(name)).collect(), ..WatchPlan::default() },
+            steps: vec![StopStep { signal: libc::SIGTERM, grace: 30.0 }],
+            ..RunPlan::default()
+        }
+    }
+
+    fn start(plan: RunPlan) -> (Receiver<Option<f64>>, Sender<Step>, std::thread::JoinHandle<Ended>) {
+        let (waiting_tx, waiting) = channel();
+        let (steps, steps_rx) = channel();
+        let run = std::thread::spawn(move || {
+            let mut clock = TestClock { now: 0.0, waiting: waiting_tx, steps: steps_rx };
+            let report = Report {
+                started: &mut |_| {},
+                stalled: &mut |_| {},
+                unavailable: &mut |_| {},
+                stops: &mut std::io::sink(),
+                output: &mut |_| {},
+            };
+            supervise_on(&mut clock, &plan, report).unwrap()
+        });
+        (waiting, steps, run)
+    }
+
+    #[test]
+    fn a_run_kept_busy_by_a_declared_log_alone_is_not_stalled() {
+        let dir = TempDir::new();
+        let (waiting, steps, run) = start(quiet_command(&dir, &["run.log", "editor.log"]));
+        assert_eq!(waiting.recv().unwrap(), Some(10.0));
+        steps.send(Step::Advance(6.0)).unwrap();
+        assert_eq!(waiting.recv().unwrap(), Some(4.0));
+        append(&dir.path("editor.log"), b"compiling the core\n");
+        steps.send(Step::Deliver).unwrap();
+        assert_eq!(waiting.recv().unwrap(), Some(10.0));
+        steps.send(Step::Advance(6.0)).unwrap();
+        assert_eq!(waiting.recv().unwrap(), Some(4.0));
+        append(&dir.path("editor.log"), b"linking the game\n");
+        steps.send(Step::Deliver).unwrap();
+        assert_eq!(waiting.recv().unwrap(), Some(10.0), "12 s of silent output and still running");
+        fs::write(dir.path("finish.fifo"), "done\n").unwrap();
+        // SIGCHLD is the process's, so a child of another test running in this process can wake
+        // the loop once more after its own command's exit: hand over events until the run ends.
+        steps.send(Step::Deliver).unwrap();
+        while waiting.recv().is_ok() {
+            steps.send(Step::Deliver).unwrap();
+        }
+        assert_eq!(run.join().unwrap(), Ended::Exit(0));
+    }
+
+    #[test]
+    fn a_run_whose_log_is_not_declared_is_stalled() {
+        let dir = TempDir::new();
+        let (waiting, steps, run) = start(quiet_command(&dir, &["run.log"]));
+        assert_eq!(waiting.recv().unwrap(), Some(10.0));
+        steps.send(Step::Advance(6.0)).unwrap();
+        assert_eq!(waiting.recv().unwrap(), Some(4.0));
+        append(&dir.path("editor.log"), b"compiling the core\n");
+        steps.send(Step::Advance(4.0)).unwrap();
+        assert_eq!(run.join().unwrap(), Ended::Stall(Some(128 + libc::SIGTERM)));
+    }
+}
