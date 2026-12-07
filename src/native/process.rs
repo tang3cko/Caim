@@ -406,6 +406,9 @@ pub fn supervise(plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
 pub fn run(plan: &RunPlan) -> Result<i32> {
     let mut stdout = io::stdout();
     let idle = plan.idle.unwrap_or_default();
+    if !plan.outcome.is_empty() {
+        let _ = fs::write(&plan.outcome, "");
+    }
     let ended = supervise(
         plan,
         Report {
@@ -418,7 +421,15 @@ pub fn run(plan: &RunPlan) -> Result<i32> {
             stops: &mut stdout,
             output: &mut |_| {},
         },
-    )?;
+    );
+    let ended = match ended {
+        Ok(ended) => ended,
+        Err(error) => {
+            let status = if matches!(error, Error::Usage(_)) { crate::error::USAGE } else { crate::error::FAILED };
+            record(&plan.outcome, &format!("unavailable status={status}"));
+            return Err(error);
+        }
+    };
     record(&plan.outcome, &ended.describe());
     Ok(match ended {
         Ended::Exit(_) => 0,

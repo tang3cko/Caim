@@ -263,6 +263,58 @@ fn run_records_the_exit() {
 }
 
 #[test]
+fn run_records_a_command_that_cannot_start() {
+    let dir = TempDir::new();
+    fs::write(dir.path("outcome"), "exit 0\n").unwrap();
+    let args = [
+        "run",
+        "--idle",
+        "5",
+        "--output",
+        &dir.text("out.log"),
+        "--outcome",
+        &dir.text("outcome"),
+        "--step",
+        "TERM:1",
+        "--",
+        "/nonexistent/cmd",
+    ];
+    let (status, output) = run(caim().args(args));
+    assert_eq!(status, 125, "{output}");
+    assert_eq!(
+        fs::read_to_string(dir.path("outcome")).unwrap(),
+        "unavailable status=125\n",
+        "the previous outcome must not survive: {output}"
+    );
+}
+
+#[test]
+fn run_empties_the_outcome_when_it_begins() {
+    let dir = TempDir::new();
+    fs::write(dir.path("outcome"), "exit 0\n").unwrap();
+    let args = [
+        "run",
+        "--idle",
+        "180",
+        "--output",
+        &dir.text("out.log"),
+        "--outcome",
+        &dir.text("outcome"),
+        "--step",
+        "TERM:20",
+        "--",
+        "/bin/sh",
+        "-c",
+        "if [ -s \"$0\" ]; then echo stale; else echo empty; fi",
+        &dir.text("outcome"),
+    ];
+    let (status, output) = run(caim().args(args));
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(dir.path("out.log")).unwrap(), "empty\n");
+    assert_eq!(fs::read_to_string(dir.path("outcome")).unwrap(), "exit 0\n");
+}
+
+#[test]
 fn run_stops_a_silent_command() {
     let dir = TempDir::new();
     let args = [
