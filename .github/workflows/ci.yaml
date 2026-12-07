@@ -103,7 +103,9 @@ jobs:
       - name: cargo deny
         env:
           CHECKS: ${{ matrix.checks }}
-        run: cargo deny --locked check $CHECKS
+        run: |
+          read -ra checks <<< "$CHECKS"
+          cargo deny --locked check "${checks[@]}"
 
   ci-result:
     name: CI Result
