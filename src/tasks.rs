@@ -1128,7 +1128,7 @@ impl<'a> Runner<'a> {
                 let required_task = &tasks[&deeper.task];
                 let required = self.required(other, deeper, required_task, other_values)?;
                 let key = run_key(&required_task.name, &required);
-                if pending.iter().any(|(_, _, direct)| *direct == key) || self.done.contains(&key) {
+                if self.done.contains(&key) {
                     continue;
                 }
                 let status = self.run(required_task, &required, true);
@@ -1137,6 +1137,7 @@ impl<'a> Runner<'a> {
                 }
             }
         }
+        pending.retain(|(_, _, key)| !self.done.contains(key));
         let executable = std::env::current_exe().map_err(|_| (task.name.clone(), FAILED))?;
         let done: Vec<String> = self.done.iter().cloned().collect();
         let mut running = Vec::new();

@@ -1557,3 +1557,25 @@ fn a_quiet_requirement_holds_its_lock_hooks_lines_too() {
     assert_eq!(status, 0, "{stdout}{stderr}");
     assert_eq!(stdout, "[import] exit=0\ndeploying\n[deploy] exit=0\n");
 }
+
+#[test]
+fn a_requirement_shared_inside_a_parallel_run_runs_once() {
+    let scratch = TempDir::new();
+    let ran = scratch.path("ran");
+    for (case, a_requires, extra) in [("direct", "[\"b\"]", ""), ("through another task", "[\"x\"]", "x")] {
+        let project = Project::new();
+        fs::write(&ran, "").unwrap();
+        project.task("check", "b", SIMPLE, "echo b >> \"$RAN\"");
+        if !extra.is_empty() {
+            project.task("check", "x", "description = \"x\"\nrequires = [\"b\"]\n", "echo x >> \"$RAN\"");
+        }
+        project.task("check", "a", &format!("description = \"a\"\nrequires = {a_requires}\n"), "echo a >> \"$RAN\"");
+        project.task("check", "top", "description = \"t\"\nrequires = [\"a\", \"b\"]\nparallel = true\n", "echo top");
+        let (status, stdout, stderr) = split(project.x(&["top"]).env("RAN", &ran));
+        assert_eq!(status, 0, "{case}: {stdout}{stderr}");
+        let order: Vec<String> = fs::read_to_string(&ran).unwrap().lines().map(String::from).collect();
+        assert_eq!(order.iter().filter(|task| *task == "b").count(), 1, "{case}: b ran {order:?}");
+        let at = |task: &str| order.iter().position(|seen| seen == task).unwrap();
+        assert!(at("b") < at("a"), "{case}: b runs before a, which requires it: {order:?}");
+    }
+}
