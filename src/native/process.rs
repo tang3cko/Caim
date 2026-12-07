@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 fn remaining(group: i32, pids: &[i32]) -> Result<BTreeSet<i32>> {
     let mut found = BTreeSet::new();
@@ -181,8 +182,41 @@ pub fn spawn(plan: &RunPlan) -> Result<i32> {
 fn start(plan: &RunPlan) -> Result<(i32, Option<OwnedFd>)> {
     let environment = environment(plan)?;
     let pipe = if plan.capture && !plan.inherit { Some(output_pipe()?) } else { None };
-    let pid = os::start(plan, pipe.as_ref().map(|(_, write)| write.as_raw_fd()), &environment)?;
+    let name = plan.command.first().ok_or_else(|| Error::Usage("no command".into()))?;
+    let path = plan.environment.iter().find(|(key, _)| key == "PATH").map(|(_, value)| value.as_str());
+    let program = resolve(name, path, plan.directory.as_deref().map(Path::new)).map_err(|errno| {
+        let error = io::Error::from_raw_os_error(errno);
+        Error::Start(errno, format!("start {name}: {error}"))
+    })?;
+    let pid =
+        os::start(plan, &program.to_string_lossy(), pipe.as_ref().map(|(_, write)| write.as_raw_fd()), &environment)?;
     Ok((pid, pipe.map(|(read, _)| read)))
+}
+
+pub fn resolve(program: &str, path: Option<&str>, directory: Option<&Path>) -> std::result::Result<PathBuf, i32> {
+    if program.contains('/') {
+        return Ok(PathBuf::from(program));
+    }
+    let inherited = std::env::var("PATH").ok();
+    let path = path.or(inherited.as_deref()).unwrap_or("/usr/bin:/bin");
+    let mut denied = false;
+    for entry in path.split(':') {
+        let entry = if entry.is_empty() { "." } else { entry };
+        let candidate = match directory {
+            Some(directory) => directory.join(entry).join(program),
+            None => Path::new(entry).join(program),
+        };
+        if !candidate.is_file() {
+            continue;
+        }
+        let executable = CString::new(candidate.as_os_str().as_bytes())
+            .is_ok_and(|name| unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0);
+        if executable {
+            return Ok(candidate);
+        }
+        denied = true;
+    }
+    Err(if denied { libc::EACCES } else { libc::ENOENT })
 }
 
 pub fn reap(pid: i32, block: bool) -> Option<i32> {

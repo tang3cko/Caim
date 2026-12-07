@@ -310,10 +310,27 @@ fn stop_steps(task: &Task) -> Vec<StopStep> {
     }
 }
 
-fn missing_program(task: &Task) -> Option<&str> {
+fn missing_program(task: &Task, directory: &Path) -> Option<(i32, String)> {
     let Some(Run::Command(declared)) = &task.declaration.run else { return None };
     let first = declared.first()?;
-    (first.contains('/') && !executable(Path::new(&task.command[0]))).then_some(first.as_str())
+    let errno = if first.contains('/') {
+        let path = Path::new(&task.command[0]);
+        match (executable(path), path.exists()) {
+            (true, _) => return None,
+            (false, true) => libc::EACCES,
+            (false, false) => libc::ENOENT,
+        }
+    } else {
+        match native::resolve(first, task.declaration.env.get("PATH").map(String::as_str), Some(directory)) {
+            Ok(_) => return None,
+            Err(errno) => errno,
+        }
+    };
+    Some(if errno == libc::EACCES {
+        (CANNOT_EXECUTE, format!("{first} is not executable"))
+    } else {
+        (NOT_FOUND, format!("{first} does not exist"))
+    })
 }
 
 fn missing_script(task: &Task) -> Option<&str> {
@@ -1323,11 +1340,9 @@ impl<'a> Runner<'a> {
             }
         }
 
-        let missing = match (missing_program(task), missing_script(task), &task.declaration.dir) {
-            (Some(program), _, _) if Path::new(&task.command[0]).exists() => {
-                Some((CANNOT_EXECUTE, format!("{program} is not executable")))
-            }
-            (Some(program), _, _) => Some((NOT_FOUND, format!("{program} does not exist"))),
+        let missing = match (missing_program(task, &self.directory(task)), missing_script(task), &task.declaration.dir)
+        {
+            (Some(missing), _, _) => Some(missing),
             (None, Some(script), _) => Some((NOT_FOUND, format!("{script} does not exist"))),
             (None, None, Some(dir)) if !self.directory(task).is_dir() => {
                 Some((CONFIG, format!("its dir {dir} is not a directory")))
