@@ -27,8 +27,6 @@ fn process_id(text: &str) -> Result<i32> {
     Ok(value as i32)
 }
 
-/// A process group to stop. Group 1 is refused: kill(-1, ...) reaches every process the caller may
-/// signal, not a group.
 fn process_group(text: &str) -> Result<i32> {
     match process_id(text) {
         Ok(group) if group > 1 => Ok(group),
@@ -326,7 +324,6 @@ mod tests {
 
     #[test]
     fn a_process_group_to_stop_is_two_or_more() {
-        // Group 1 would become kill(-1, ...), which reaches every process the caller may signal.
         for text in ["1", "0", "-1", "-42"] {
             assert!(process_group(text).is_err(), "{text}");
         }

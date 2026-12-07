@@ -79,7 +79,6 @@ pub struct Declaration {
     pub group: Option<String>,
     #[serde(default)]
     pub parallel: bool,
-    /// Run because another task requires it, the task's output is shown only if it fails.
     #[serde(default)]
     pub quiet: bool,
 }
@@ -929,7 +928,6 @@ impl Reason {
 /// supervision.
 struct Out {
     ended_line: bool,
-    /// The output of a quiet task run as a requirement, kept until its status is known.
     held: Option<Vec<u8>>,
 }
 
@@ -940,7 +938,6 @@ impl Out {
         let _ = stdout.flush();
     }
 
-    /// The task's own output and its hooks' lines, which a quiet requirement holds back.
     fn task_output(&mut self, bytes: &[u8]) {
         match &mut self.held {
             Some(held) => held.extend_from_slice(bytes),
@@ -967,7 +964,6 @@ impl Out {
         self.held = Some(Vec::new());
     }
 
-    /// Ends holding: what was held is shown when the task did not pass, and dropped when it did.
     fn release(&mut self, show: bool) {
         if let Some(held) = self.held.take()
             && show
@@ -1041,7 +1037,6 @@ const DONE: &str = "CAIM_DONE";
 
 /// Copies a child caim's output line by line with its task's name in front, so the lines of tasks
 /// running together stay apart; the child's own "[task] exit=N" line already carries the name.
-/// With `held`, the lines go there instead, for a quiet requirement whose status is not known yet.
 fn prefixed(
     pipe: impl io::Read + Send + 'static,
     prefix: String,
@@ -1162,7 +1157,6 @@ impl<'a> Runner<'a> {
                 }
             };
             let prefix = format!("[{}] ", other.name);
-            // A quiet requirement's output waits for its status; caim's own messages on stderr do not.
             let held = other.declaration.quiet.then(std::sync::Arc::default);
             let stdout = child.stdout.take().map(|pipe| prefixed(pipe, prefix.clone(), false, held.clone()));
             let stderr = child.stderr.take().map(|pipe| prefixed(pipe, prefix, true, None));
@@ -1180,7 +1174,6 @@ impl<'a> Runner<'a> {
             }
             if let Some(held) = held {
                 let held = std::mem::take(&mut *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-                // The child's last line is its own "[task] exit=N", shown whatever the status.
                 let shown = if status == OK { last_line_of(&held) } else { &held[..] };
                 self.out.borrow().write(shown);
             }
@@ -1243,8 +1236,6 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// Runs a task to its end; `as_requirement` when another task requires it rather than the line
-    /// names it.
     fn run(&mut self, task: &Task, values: &BTreeMap<String, String>, as_requirement: bool) -> i32 {
         let name = &task.name;
         if task.declaration.parallel
@@ -1311,8 +1302,6 @@ impl<'a> Runner<'a> {
         status
     }
 
-    /// Runs a task that holds its groups and prints its "[task] exit=N" line. A quiet requirement's
-    /// output, its hooks' lines included, is held from its lock hook on and shown only if it fails.
     fn run_holding(&mut self, task: &Task, values: &BTreeMap<String, String>, quiet: bool) -> i32 {
         if quiet {
             self.out.borrow_mut().hold();
