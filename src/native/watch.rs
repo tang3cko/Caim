@@ -150,8 +150,6 @@ impl Stream<'_> {
     }
 }
 
-/// Where the watch reads the time and waits for its next events. A run uses the monotonic clock;
-/// a test supplies its own, so a stall verdict needs no real idle time to pass.
 pub trait Clock {
     fn now(&mut self) -> f64;
     fn wait(&mut self, queue: &Queue, timeout: Option<f64>) -> Result<Vec<Event>>;
