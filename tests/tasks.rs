@@ -1501,6 +1501,23 @@ fn a_quiet_requirement_shows_its_output_only_when_it_fails() {
 }
 
 #[test]
+fn the_requirements_of_a_quiet_task_keep_their_own_setting() {
+    let project = Project::new();
+    project.task("check", "fetch", SIMPLE, "echo fetching");
+    project.task("check", "unpack", "description = \"u\"\nquiet = true\n", "echo unpacking");
+    project.task(
+        "check",
+        "import",
+        "description = \"i\"\nquiet = true\nrequires = [\"fetch\", \"unpack\"]\n",
+        "echo importing",
+    );
+    project.task("check", "deploy", "description = \"d\"\nrequires = [\"import\"]\n", "echo deploying");
+    let (status, stdout, stderr) = split(&mut project.x(&["deploy"]));
+    assert_eq!(status, 0, "{stdout}{stderr}");
+    assert_eq!(stdout, "fetching\n[fetch] exit=0\n[unpack] exit=0\n[import] exit=0\ndeploying\n[deploy] exit=0\n");
+}
+
+#[test]
 fn a_quiet_parallel_requirement_shows_its_output_only_when_it_fails() {
     let project = Project::new();
     project.task("check", "import", "description = \"i\"\nquiet = true\n", "echo importing; exit \"${FAIL:-0}\"");
