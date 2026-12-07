@@ -730,3 +730,47 @@ fn script_is_not_a_task_name() {
     let (status, output) = run(caim().arg("list").env("CAIM_ROOT", &dir.0));
     assert_eq!(status, 78, "{output}");
 }
+
+#[test]
+fn a_termination_signal_during_a_run_ends_the_script_there() {
+    let dir = TempDir::new();
+    fifo(&dir, "started.fifo");
+    let source = r#"
+        local dir = caim.args.dir
+        caim.defer(function()
+            local f = io.open(dir .. "/cleaned", "w"); f:write("yes"); f:close()
+        end)
+        caim.run{ "sh", "-c", "echo started > '" .. dir .. "/started.fifo'; exec tail -f /dev/null",
+                  output = dir .. "/first.log", idle = 600 }
+        caim.run{ "sh", "-c", "echo ran > '" .. dir .. "/second'", output = dir .. "/second.log", idle = 600 }
+        print("not reached")
+    "#;
+    let child = spawn(&mut script(&dir, source));
+    assert_eq!(fs::read_to_string(dir.path("started.fifo")).unwrap(), "started\n");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let (status, output) = finish(child);
+    assert_eq!(status, 128 + libc::SIGTERM, "{output}");
+    assert!(!output.contains("not reached"), "{output}");
+    assert!(!dir.path("second").exists(), "the next run started after TERM: {output}");
+    assert_eq!(fs::read_to_string(dir.path("cleaned")).unwrap(), "yes");
+}
+
+#[test]
+fn a_termination_signal_during_a_run_in_pcall_ends_the_script_too() {
+    let dir = TempDir::new();
+    fifo(&dir, "started.fifo");
+    let source = r#"
+        local dir = caim.args.dir
+        local caught = pcall(caim.run, { "sh", "-c", "echo started > '" .. dir .. "/started.fifo'; exec tail -f /dev/null",
+                                         output = dir .. "/first.log", idle = 600 })
+        print("pcall returned " .. tostring(caught))
+        caim.run{ "sh", "-c", "echo ran > '" .. dir .. "/second'", output = dir .. "/second.log", idle = 600 }
+    "#;
+    let child = spawn(&mut script(&dir, source));
+    assert_eq!(fs::read_to_string(dir.path("started.fifo")).unwrap(), "started\n");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let (status, output) = finish(child);
+    assert_eq!(status, 128 + libc::SIGTERM, "{output}");
+    assert!(!output.contains("pcall returned"), "pcall caught the interruption: {output}");
+    assert!(!dir.path("second").exists(), "the next run started after TERM: {output}");
+}

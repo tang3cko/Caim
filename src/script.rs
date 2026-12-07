@@ -33,6 +33,13 @@ function caim.join(id) return wait("join", id) end
 function caim.usage(message) return wait("usage", message) end
 function caim.invoke(name, args) return caim.exit(start_task(name, args)) end
 
+local run = caim.run
+function caim.run(spec)
+  local ended, status = run(spec)
+  if ended == "interrupted" and coroutine.isyieldable() then yield("interrupted") end
+  return ended, status
+end
+
 local rank = { PASS = 0, FAIL = 1, VOID = 2 }
 local names = { [0] = "PASS", "FAIL", "VOID" }
 local Verdict = {}
