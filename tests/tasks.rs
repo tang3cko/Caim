@@ -1233,12 +1233,12 @@ fn a_task_declares_its_idle_time_and_stop_steps() {
     project.task(
         "check",
         "quiet",
-        "description = \"q\"\nidle = 1\nstop = [\"INT:20\", \"KILL:20\"]\n",
+        "description = \"q\"\nidle = 0.05\nstop = [\"INT:20\", \"KILL:20\"]\n",
         "echo started; exec tail -f /dev/null",
     );
     let (status, stdout, stderr) = split(project.x(&["quiet"]).env("CAIM_STALL_SECONDS", "600"));
     assert_eq!(status, 124, "{stdout}{stderr}");
-    assert!(stderr.contains("no progress for 1 s"), "{stderr}");
+    assert!(stderr.contains("no progress for 0.05 s"), "{stderr}");
     assert!(stderr.contains("[stop] INT to 1 process(es)"), "{stderr}");
     assert_eq!(last_line(&stdout), "[quiet] exit=124 (stalled)", "{stdout}");
     for (toml, expected) in [
@@ -1410,7 +1410,7 @@ fn a_script_task_that_stops_making_progress_is_stopped() {
     lua_task(
         &project,
         "quiet",
-        "idle = 1\n",
+        "idle = 0.05\n",
         "local pid = caim.spawn{ 'sh', '-c', 'exec tail -f /dev/null' }\nprint('started')\ncaim.exit(pid)",
     );
     let (status, stdout, stderr) = split(&mut project.x(&["quiet"]));

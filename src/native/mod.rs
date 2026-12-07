@@ -20,6 +20,7 @@ pub use events::{Event, Interest, TERMINATION, Token, exited_pid, monotonic, pro
 pub use os::{Queue, Watch};
 pub use process::{
     Ended, Report, RunPlan, StopStep, reap, record, run, signal_name, signal_number, spawn, stop, supervise,
+    supervise_on,
 };
 pub use sources::{PosixFiles, Sources};
 pub use watch::{

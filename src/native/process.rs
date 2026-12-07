@@ -1,6 +1,6 @@
 use super::events::monotonic;
 use super::os::{self, Queue};
-use super::watch::{Monotonic, Registration, Stream, WatchPlan, Watched, stall_message, watch_with};
+use super::watch::{Clock, Monotonic, Registration, Stream, WatchPlan, Watched, stall_message, watch_with};
 use crate::error::{Error, Result};
 use crate::progress::Written;
 use std::collections::BTreeSet;
@@ -351,6 +351,10 @@ pub struct Report<'a> {
 }
 
 pub fn supervise(plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
+    supervise_on(&mut Monotonic, plan, report)
+}
+
+pub fn supervise_on(clock: &mut dyn Clock, plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
     let Report { started: on_start, stalled: on_stall, unavailable: on_unavailable, stops, output } = report;
     let queue = Queue::new()?;
     queue.termination()?;
@@ -367,16 +371,9 @@ pub fn supervise(plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
         reap(pid, left)
     };
     let watched = match queue.process(pid) {
-        Ok(true) => watch_with(
-            &mut Monotonic,
-            &queue,
-            plan.idle,
-            &plan.watch,
-            &plan.ready,
-            &plan.defer,
-            stream.as_mut(),
-            Some(&mut job),
-        ),
+        Ok(true) => {
+            watch_with(clock, &queue, plan.idle, &plan.watch, &plan.ready, &plan.defer, stream.as_mut(), Some(&mut job))
+        }
         Ok(false) => Ok(Watched::Exited),
         Err(error) => Err(error),
     };
