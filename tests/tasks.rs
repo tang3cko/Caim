@@ -840,6 +840,31 @@ fn stderr_line(stderr: &mut std::process::ChildStderr) -> String {
 const REFUSING: &str = "[concurrency]\ngroup = \"editor\"\non_busy = \"refuse\"\n";
 
 #[test]
+fn the_shared_holders_of_one_group_agree_on_its_limit() {
+    let shared =
+        |limit: &str| format!("description = \"t\"\n[concurrency]\ngroup = \"gpu\"\nmode = \"shared\"\n{limit}");
+    for (first, second, expected) in [
+        (shared("limit = 1\n"), shared("limit = 3\n"), Some("shared with limit 3, but with limit 1 in a")),
+        (shared("limit = 2\n"), shared(""), Some("shared with no limit, but with limit 2 in a")),
+        (shared("limit = 2\n"), "description = \"t\"\nconcurrency = \"gpu\"\n".to_string(), None),
+        (shared("limit = 2\n"), shared("limit = 2\n"), None),
+        (shared("limit = 1\n"), format!("{}scope = \"checkout\"\n", shared("limit = 3\n")), None),
+    ] {
+        let project = Project::new();
+        project.task("check", "a", &first, "true");
+        project.task("check", "b", &second, "true");
+        let (status, output) = project.run(&["list"]);
+        match expected {
+            Some(expected) => {
+                assert_eq!(status, 78, "{first} / {second}: {output}");
+                assert!(output.contains(expected), "{first} / {second}: {output}");
+            }
+            None => assert_eq!(status, 0, "{first} / {second}: {output}"),
+        }
+    }
+}
+
+#[test]
 fn a_busy_group_refuses_a_run_that_asks_to_be_refused() {
     let project = Project::new();
     let scratch = TempDir::new();

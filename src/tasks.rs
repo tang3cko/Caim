@@ -358,6 +358,7 @@ pub fn discover(
             }
         }
     }
+    check_shared_limits_agree(&tasks)?;
     fn visit(name: &str, tasks: &BTreeMap<String, Task>, path: &mut Vec<String>) -> Result<()> {
         if path.iter().any(|seen| seen == name) {
             path.push(name.to_string());
@@ -374,6 +375,33 @@ pub fn discover(
         visit(name, &tasks, &mut Vec::new())?;
     }
     Ok((commands, tasks))
+}
+
+fn check_shared_limits_agree(tasks: &BTreeMap<String, Task>) -> Result<()> {
+    let mut first: BTreeMap<(String, String), (&str, Option<u32>)> = BTreeMap::new();
+    let shown = |limit: Option<u32>| limit.map_or("no limit".to_string(), |limit| format!("limit {limit}"));
+    for task in tasks.values() {
+        let shared = task.declaration.concurrency.iter().filter(|group| group.mode == concurrency::Mode::Shared);
+        for group in shared {
+            let key = (format!("{:?}", group.scope), group.group.clone());
+            match first.get(&key) {
+                None => {
+                    first.insert(key, (&task.name, group.limit));
+                }
+                Some((other, limit)) if *limit != group.limit => {
+                    return Err(setup(format!(
+                        "{}: concurrency group {} is shared with {}, but with {} in {other}",
+                        task.name,
+                        group.group,
+                        shown(group.limit),
+                        shown(*limit)
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_requirement(task: &Task, requirement: &Requirement, other: &Task) -> std::result::Result<(), String> {

@@ -137,7 +137,7 @@ scope = "project"                 # "project" (the default), "checkout" or "mach
 on_busy = "refuse"                # "wait" (the default) or "refuse": exit 75 at once
 ```
 
-`project` is every checkout whose `caim.toml` gives the same name, worktrees included; `checkout` is one directory; `machine` is every project of the user. A waiting run says who holds the group and waits for its release, never for a time. A run passes its groups to the tasks it requires and to a caim its command starts, so neither waits on it. The locks are flock(2)ed files under `~/Library/Caches/caim/locks` on macOS and `$XDG_CACHE_HOME/caim/locks` elsewhere (`CAIM_LOCK_DIR` overrides it); the kernel frees them when a holder dies.
+`project` is every checkout whose `caim.toml` gives the same name, worktrees included; `checkout` is one directory; `machine` is every project of the user. A `limit` is the group's: the tasks of a `caim.toml` that hold one group in one scope as shared give the same `limit`, or none, and a `caim.toml` where they differ is invalid. An exclusive holder of the same group takes no limit. A waiting run says who holds the group and waits for its release, never for a time. A run passes its groups to the tasks it requires and to a caim its command starts, so neither waits on it. The locks are flock(2)ed files under `~/Library/Caches/caim/locks` on macOS and `$XDG_CACHE_HOME/caim/locks` elsewhere (`CAIM_LOCK_DIR` overrides it); the kernel frees them when a holder dies.
 
 ### Environment
 
