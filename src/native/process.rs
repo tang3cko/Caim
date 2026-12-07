@@ -354,7 +354,6 @@ pub fn supervise(plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
     supervise_on(&mut Monotonic, plan, report)
 }
 
-/// `supervise` with the clock its watch reads the time and waits on, so a test can supply one.
 pub fn supervise_on(clock: &mut dyn Clock, plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
     let Report { started: on_start, stalled: on_stall, unavailable: on_unavailable, stops, output } = report;
     let queue = Queue::new()?;

@@ -321,8 +321,6 @@ mod supervised {
         Deliver,
     }
 
-    // As in the clocked tests: time moves only when the test says, and a delivery hands over the
-    // kernel events of what the test has just done.
     struct TestClock {
         now: f64,
         waiting: Sender<Option<f64>>,
@@ -350,8 +348,6 @@ mod supervised {
         }
     }
 
-    // A command that writes nothing to its output and waits for a line on a fifo, with a log the
-    // test writes to beside it.
     fn quiet_command(dir: &TempDir, logs: &[&str]) -> RunPlan {
         let finish = CString::new(dir.text("finish.fifo")).unwrap();
         assert_eq!(unsafe { libc::mkfifo(finish.as_ptr(), 0o600) }, 0);
@@ -400,8 +396,6 @@ mod supervised {
         steps.send(Step::Deliver).unwrap();
         assert_eq!(waiting.recv().unwrap(), Some(10.0), "12 s of silent output and still running");
         fs::write(dir.path("finish.fifo"), "done\n").unwrap();
-        // SIGCHLD is the process's, so a child of another test running in this process can wake
-        // the loop once more after its own command's exit: hand over events until the run ends.
         steps.send(Step::Deliver).unwrap();
         while waiting.recv().is_ok() {
             steps.send(Step::Deliver).unwrap();
