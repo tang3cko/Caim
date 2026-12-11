@@ -122,7 +122,7 @@ A task needs only `run`, or `script` in its place: a string goes through `sh -c`
 | `human` | Marks a task a person runs rather than an agent | `false` |
 | `hidden` | Leaves the task out of `list` | `false` |
 
-A hook is declared under `[hooks.<name>]` with its own `run`. A lock hook that fails ends the run with its status; an after hook sees `CAIM_STATUS` and exits 0 to leave it, or with the status the run should end with. A command can also declare progress sources while it runs, by appending `log /absolute/path` or `dir /absolute/path` to the file `CAIM_DECLARED` names.
+A hook is declared under `[hooks.<name>]` with its own `run`. A lock hook that fails ends the run with its status; an after hook sees `CAIM_STATUS` and exits 0 to leave it, or with the status the run should end with. A command can also declare progress sources while it runs, by appending `log /absolute/path` or `dir /absolute/path` to the file `CAIM_DECLARED` names. A declared source that is removed, folder and all, is waited for again from the nearest folder still there, as one not yet made is, so a task may clear its own logs before it ends.
 
 ### Concurrency
 
