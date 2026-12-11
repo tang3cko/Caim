@@ -113,6 +113,34 @@ fn parent_of(path: &str) -> String {
     }
 }
 
+enum Anchor<W> {
+    Kept,
+    New(String, W),
+}
+
+fn anchor_for<W>(
+    path: &str,
+    mut is_directory: impl FnMut(&str) -> io::Result<bool>,
+    kept: impl Fn(&str) -> bool,
+    mut watch: impl FnMut(&str) -> io::Result<W>,
+) -> Result<Anchor<W>> {
+    let mut ancestor = parent_of(path);
+    loop {
+        match is_directory(&ancestor) {
+            Ok(true) if kept(&ancestor) => return Ok(Anchor::Kept),
+            Ok(true) => match watch(&ancestor) {
+                Ok(watched) => return Ok(Anchor::New(ancestor, watched)),
+                Err(error) if missing(&error) && ancestor != "/" => {}
+                Err(error) => return Err(Error::io(format!("open {ancestor}"), error)),
+            },
+            Ok(false) => {}
+            Err(error) if missing(&error) && ancestor != "/" => {}
+            Err(error) => return Err(Error::io(format!("stat {ancestor}"), error)),
+        }
+        ancestor = parent_of(&ancestor);
+    }
+}
+
 pub struct Sources {
     filesystem: PosixFiles,
     sources: Vec<Source>,
@@ -216,28 +244,21 @@ impl Sources {
             source.anchor_path.clear();
             return Ok(());
         }
-        let mut ancestor = parent_of(&source.path);
-        loop {
-            match fs::symlink_metadata(&ancestor) {
-                Ok(info) if info.is_dir() => break,
-                Ok(_) => {}
-                Err(error) if missing(&error) => {}
-                Err(error) => return Err(Error::io(format!("stat {ancestor}"), error)),
+        let kept = source.anchor.is_some().then(|| source.anchor_path.clone());
+        let anchor = anchor_for(
+            &source.path,
+            |path| fs::symlink_metadata(path).map(|info| info.is_dir()),
+            |path| kept.as_deref() == Some(path),
+            |path| queue.watch(Path::new(path), true, Interest::Ancestor),
+        )?;
+        if let Anchor::New(ancestor, watch) = anchor {
+            if let Some(old) = source.anchor.take() {
+                self.owners.remove(&old.token());
             }
-            ancestor = parent_of(&ancestor);
+            self.owners.insert(watch.token(), id);
+            source.anchor = Some(watch);
+            source.anchor_path = ancestor;
         }
-        if ancestor == source.anchor_path && source.anchor.is_some() {
-            return Ok(());
-        }
-        if let Some(watch) = source.anchor.take() {
-            self.owners.remove(&watch.token());
-        }
-        let watch = queue
-            .watch(Path::new(&ancestor), true, Interest::Ancestor)
-            .map_err(|error| Error::io(format!("open {ancestor}"), error))?;
-        self.owners.insert(watch.token(), id);
-        source.anchor = Some(watch);
-        source.anchor_path = ancestor;
         Ok(())
     }
 
@@ -267,5 +288,63 @@ impl Sources {
                 Ok((self.sources.len() != before, more))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn absent() -> io::Error {
+        io::Error::from_raw_os_error(libc::ENOENT)
+    }
+
+    #[test]
+    fn a_folder_removed_before_its_watch_opens_hands_the_anchor_to_its_parent() {
+        let mut tried = Vec::new();
+        let anchor = anchor_for(
+            "/run/work/run.log",
+            |_| Ok(true),
+            |_| false,
+            |path| {
+                tried.push(path.to_string());
+                if path == "/run/work" { Err(absent()) } else { Ok(path.to_string()) }
+            },
+        );
+        assert!(matches!(anchor, Ok(Anchor::New(ref at, _)) if at == "/run"));
+        assert_eq!(tried, ["/run/work", "/run"]);
+    }
+
+    #[test]
+    fn the_anchor_already_watched_is_kept() {
+        let anchor = anchor_for(
+            "/run/work/run.log",
+            |_| Ok(true),
+            |path| path == "/run/work",
+            |_| -> io::Result<()> { panic!("a kept anchor opens no watch") },
+        );
+        assert!(matches!(anchor, Ok(Anchor::Kept)));
+    }
+
+    #[test]
+    fn a_missing_folder_is_passed_over_for_the_nearest_present_one() {
+        let anchor = anchor_for(
+            "/run/work/deep/run.log",
+            |path| if path.starts_with("/run/work") { Err(absent()) } else { Ok(true) },
+            |_| false,
+            |path| Ok(path.to_string()),
+        );
+        assert!(matches!(anchor, Ok(Anchor::New(ref at, _)) if at == "/run"));
+    }
+
+    #[test]
+    fn a_watch_refused_for_another_reason_is_still_an_error() {
+        let anchor = anchor_for(
+            "/run/work/run.log",
+            |_| Ok(true),
+            |_| false,
+            |_| -> io::Result<()> { Err(io::Error::from_raw_os_error(libc::EACCES)) },
+        );
+        assert!(matches!(anchor, Err(Error::Unavailable(ref message)) if message.starts_with("open /run/work")));
     }
 }
