@@ -121,6 +121,36 @@ fn list_shows_tasks_by_group() {
 }
 
 #[test]
+fn help_and_dry_run_explain_guarding_and_shared_limits_without_running_tasks() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "quiet",
+        "quiet = true\nconcurrency = { group = 'g', mode = 'shared', limit = 2, scope = 'checkout' }",
+        "touch ran",
+    );
+    project.task("check", "top", "parallel = true\nrequires = ['quiet']\nguard = false", "touch ran");
+    let (status, help) = project.run(&["help"]);
+    assert_eq!(status, 0, "{help}");
+    assert!(help.contains("tasks:") && help.contains("quiet") && help.contains("top"), "{help}");
+    for (name, note) in [("top", "no stall guard"), ("quiet", "when required, shows its output only if it fails")] {
+        let (status, help) = project.run(&["help", name]);
+        assert_eq!(status, 0, "{help}");
+        assert!(help.contains(note), "{help}");
+        assert_eq!(project.run(&[name, "--help"]).1, help);
+    }
+    let group = "g (shared, at most 2 at once, per checkout)";
+    assert!(project.run(&["help", "quiet"]).1.contains(group));
+    let (status, plan) = project.run(&["--dry-run", "top"]);
+    assert_eq!(status, 0, "{plan}");
+    for note in [group, "stall guard: off", "output: held when required", "runs its requirements in parallel: quiet"] {
+        assert!(plan.contains(note), "{plan}");
+    }
+    assert_eq!(project.run(&["--dry-run"]).0, 64);
+    assert!(!project.dir.path("ran").exists());
+}
+
+#[test]
 fn bad_usage_is_64_before_anything_runs() {
     let project = Project::new();
     let toml = format!(
@@ -155,6 +185,10 @@ fn bad_usage_is_64_before_anything_runs() {
 #[test]
 fn a_broken_declaration_stops_everything_as_setup() {
     let cases: Vec<(&str, &str, &str, &str)> = vec![
+        ("check", "double", "[[args]]\nname='a'\nhelp='h'\n[[args]]\nname='a'\nhelp='h'", "declared twice"),
+        ("check", "switch", "[[args]]\nname='a'\nhelp='h'\nflag=true\nrequired=true", "is a flag"),
+        ("check", "switch", "[[args]]\nname='a'\nhelp='h'\nflag=true\ndefault='x'", "is a flag"),
+        ("check", "switch", "[[args]]\nname='a'\nhelp='h'\nflag=true\nchoices=['a']", "is a flag"),
         ("check", "typo", "description = \"t\"\ngaurd = true\n", "unknown field `gaurd`"),
         ("check", "layered", "description = \"t\"\nlayer = \"check\"\n", "unknown field `layer`"),
         ("Bad_Group", "grouped", SIMPLE, "group \"Bad_Group\" is not lowercase letters"),
@@ -435,6 +469,42 @@ fn an_interrupted_run_is_void() {
 }
 
 #[test]
+fn only_a_matching_launch_registration_is_stopped_on_interrupt() {
+    let project = Project::new();
+    let mut owned = Waiting::start();
+    let mut unrelated = Waiting::start();
+    let start = |pid: String| {
+        let (code, output) = run(Command::new("ps").args(["-p", &pid, "-o", "lstart="]));
+        assert_eq!(code, 0, "{output}");
+        output.trim().to_string()
+    };
+    let other = unrelated.pid();
+    let started = start(unrelated.pid_text());
+    let registry = format!(
+        "bad\nbad\t{started}\tbash\n0\t{started}\tbash\n{other}\twrong\tbash\n{other}\t{started}\t(\n\
+         {other}\t{started}\t^never$\n{}\t{}\tbash\n",
+        owned.pid(),
+        start(owned.pid_text())
+    );
+    project.task(
+        "check",
+        "job",
+        "stop = ['TERM:5']",
+        r#"printf '%s' "$REGISTRY" > "$CAIM_LAUNCH_REGISTRY"; echo ready; exec tail -f /dev/null"#,
+    );
+    let mut child = spawn(project.x(&["job"]).env("REGISTRY", registry));
+    assert_eq!(stdout_line(child.stdout.as_mut().unwrap()), "ready\n");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let (code, output) = finish(child);
+    assert_eq!(code, 143, "{output}");
+    assert_eq!(run(caim().args(["exit", &owned.pid_text(), "5"])).0, 0, "{output}");
+    assert_eq!(owned.reap(), 143);
+    assert!(unrelated.child.try_wait().unwrap().is_none());
+    unrelated.stop();
+    assert_eq!(unrelated.reap(), 0);
+}
+
+#[test]
 fn interrupting_a_hook_stops_its_process_group_and_skips_the_next_command() {
     for stage in ["lock = 'hold'", "after = ['hold', 'later']"] {
         let project = Project::new();
@@ -461,6 +531,27 @@ fn interrupting_a_hook_stops_its_process_group_and_skips_the_next_command() {
         assert_eq!(project.dir.path("ran").exists(), stage.starts_with("after"));
         assert!(!project.dir.path("later").exists());
     }
+}
+
+#[test]
+fn a_background_hook_writer_cannot_hold_a_parallel_requirement_open() {
+    let project = Project::new();
+    project.hook("hold", r#"printf diagnostic >&2; "$CAIM" written go 30 >/dev/null &"#);
+    project.task("check", "kid", "lock = 'hold'", "true");
+    project.task("check", "top", "requires = ['kid']\nparallel = true", "touch ran");
+    let go = project.dir.path("go");
+    fs::write(&go, "").unwrap();
+    let mut child = spawn(&mut project.x(&["top"]));
+    let line = stdout_line(child.stdout.as_mut().unwrap());
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "3"]));
+    append(&go, b"go");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(line, "[kid] exit=0\n");
+    assert_eq!(exited, 0);
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"[kid] diagnostic\n");
+    assert_eq!(output.stdout, b"[top] exit=0\n");
+    assert!(project.dir.path("ran").exists());
 }
 
 #[test]
@@ -564,6 +655,85 @@ fn interrupting_parallel_requirements_stops_every_worker_and_command() {
 }
 
 #[test]
+fn a_full_stdout_pipe_does_not_prevent_interruption_or_stall_detection() {
+    for interrupt in [true, false] {
+        let project = Project::new();
+        let idle = if interrupt { 60 } else { 1 };
+        project.task(
+            "check",
+            "chatty",
+            &format!("idle = {idle}"),
+            "echo $$ > pid; head -c 2097152 /dev/zero; echo ready > ready; exec tail -f /dev/null",
+        );
+        let ready = project.dir.path("ready");
+        fs::write(&ready, "").unwrap();
+        let mut child = spawn(&mut project.x(&["chatty"]));
+        let ready_status = run(caim().args(["written", &ready.to_string_lossy(), "5"])).0;
+        if interrupt {
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        }
+        let exit = run(caim().args(["exit", &child.id().to_string(), "5"])).0;
+        drop(child.stdout.take());
+        let (code, output) = finish(child);
+        assert_eq!(ready_status, 0, "output blocked the command: {output}");
+        assert_eq!(exit, 0, "caim waited for its stdout reader: {output}");
+        assert_eq!(code, if interrupt { 143 } else { 124 }, "{output}");
+        assert!(output.contains("[stop] TERM"), "{output}");
+        let pid = fs::read_to_string(project.dir.path("pid")).unwrap().trim().parse().unwrap();
+        assert!(!alive(pid));
+    }
+}
+
+#[test]
+fn a_full_pipe_shared_by_output_and_diagnostics_does_not_block_shutdown() {
+    let project = Project::new();
+    project.task("check", "chatty", SIMPLE, "head -c 2097152 /dev/zero; echo ready > ready; exec tail -f /dev/null");
+    let ready = project.dir.path("ready");
+    fs::write(&ready, "").unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    let mut child = project.x(&["chatty"]).stdout(write.try_clone().unwrap()).stderr(write).spawn().unwrap();
+    let ready_status = run(caim().args(["written", &ready.to_string_lossy(), "5"])).0;
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let exit = run(caim().args(["exit", &child.id().to_string(), "5"])).0;
+    drop(read);
+    let code = status_of(child.wait().unwrap());
+    assert_eq!(ready_status, 0);
+    assert_eq!(exit, 0);
+    assert_eq!(code, 143);
+}
+
+#[test]
+fn a_continuous_stream_of_one_line_shape_still_stalls() {
+    let project = Project::new();
+    project.task("check", "repeat", "idle = 0.25", "exec yes same");
+    let child = project.x(&["repeat"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "10"]));
+    if exited != 0 {
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    }
+    let (code, output) = finish(child);
+    assert_eq!(exited, 0, "{output}");
+    assert_eq!(code, 124, "{output}");
+    assert!(output.contains("made no progress"), "{output}");
+}
+
+#[test]
+fn a_reader_that_resumes_receives_the_entire_backlog_in_order() {
+    let project = Project::new();
+    project.task("check", "buffer", SIMPLE, "echo first; head -c 3145728 /dev/zero; echo last; echo ready > ready");
+    let ready = project.dir.path("ready");
+    fs::write(&ready, "").unwrap();
+    let child = spawn(&mut project.x(&["buffer"]));
+    let (ready_status, message) = run(caim().args(["written", &ready.to_string_lossy(), "10"]));
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(ready_status, 0, "{message}");
+    assert!(output.status.success());
+    let body = output.stdout.strip_prefix(b"first\n").unwrap().strip_suffix(b"last\n[buffer] exit=0\n").unwrap();
+    assert_eq!(body.len(), 3145728);
+    assert!(body.iter().all(|&byte| byte == 0));
+}
+
+#[test]
 fn a_signal_ignored_at_start_stays_ignored_between_runs() {
     let project = Project::new();
     let ready = project.dir.path("ready");
@@ -629,6 +799,34 @@ fn a_leftover_holding_the_output_does_not_hold_the_run() {
     unsafe { libc::kill(left, libc::SIGKILL) };
     assert_eq!(status, 0, "{stdout}{stderr}");
     assert_eq!(last_line(&stdout), "[forks] exit=0", "{stdout}");
+}
+
+#[test]
+fn only_output_already_buffered_when_the_command_exits_is_forwarded() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "forks",
+        SIMPLE,
+        r#"(
+            "$CAIM" written go 30 >/dev/null || exit 1
+            if echo late | cat 2>/dev/null; then echo open > result; else echo closed > result; fi
+        ) &
+        echo early"#,
+    );
+    let go = project.dir.path("go");
+    let result = project.dir.path("result");
+    fs::write(&go, "").unwrap();
+    fs::write(&result, "").unwrap();
+    let child = spawn(&mut project.x(&["forks"]));
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "10"]));
+    append(&go, b"go");
+    let (code, output) = finish(child);
+    assert_eq!(exited, 0, "{output}");
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(output, "early\n[forks] exit=0\n");
+    written(&result);
+    assert_eq!(fs::read_to_string(result).unwrap(), "closed\n");
 }
 
 #[test]
@@ -798,6 +996,100 @@ fn a_task_runs_once_for_each_set_of_arguments() {
     let names: Vec<&str> = stdout.lines().filter(|line| !line.starts_with(' ')).collect();
     assert_eq!(names, ["build", "build", "perfcheck"], "{stdout}");
     assert!(stdout.contains("  args: CAIM_ARG_CLEAN=\"1\" CAIM_ARG_CONFIGURATION=\"Debug\"\n"), "{stdout}");
+}
+
+#[test]
+fn argument_values_that_look_like_options_do_not_merge_runs() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "pair",
+        "description = 'pair'\n[[args]]\nname = 'a'\nhelp = 'h'\n[[args]]\nname = 'b'\nhelp = 'h'\n",
+        r#"echo "$CAIM_ARG_A|$CAIM_ARG_B" >> "$ORDER""#,
+    );
+    project.task(
+        "check",
+        "fan",
+        "description = 'fan'\nparallel = true\n\
+         requires = [{ task = 'pair', args = { a = 'x --b=y', b = 'z' } }, \
+                     { task = 'pair', args = { a = 'x', b = 'y --b=z' } }]\n",
+        "true",
+    );
+    let args = ["pair", "--a=x --b=y", "--b=z", "pair", "--a=x", "--b=y --b=z", "pair", "--a=x --b=y", "--b=z"];
+    let (status, order, output) = ordered(&project, &args);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(order, "x --b=y|z\nx|y --b=z\n");
+
+    let (status, stdout, stderr) = split(project.x(&["--dry-run"]).args(args));
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout.lines().filter(|line| *line == "pair").count(), 2, "{stdout}");
+
+    let (status, order, output) = ordered(&project, &["fan"]);
+    assert_eq!(status, 0, "{output}");
+    let mut pairs: Vec<_> = order.lines().collect();
+    pairs.sort();
+    assert_eq!(pairs, ["x --b=y|z", "x|y --b=z"]);
+}
+
+#[test]
+fn parallel_requirements_distinguish_omitted_choices_from_empty_arguments() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "build",
+        "description = 'build'\n[[args]]\nname = 'mode'\nhelp = 'h'\nchoices = ['a', 'b']\n\
+         [[args]]\nname = 'tag'\nhelp = 'h'\ndefault = 'latest'\n",
+        r#"echo "mode=$CAIM_ARG_MODE tag=$CAIM_ARG_TAG" >> "$ORDER""#,
+    );
+    for (name, parallel) in [("serial", false), ("fan", true)] {
+        project.task(
+            "check",
+            name,
+            &format!(
+                "description = 'top'\nparallel = {parallel}\n\
+                 requires = [{{ task = 'build', args = {{ tag = '' }} }}]\n"
+            ),
+            "true",
+        );
+    }
+    let (status, order, output) = ordered(&project, &["build", "--mode="]);
+    assert_eq!(status, 64, "{output}");
+    assert_eq!(order, "");
+    for args in [&["build", "--tag="][..], &["serial"], &["fan"]] {
+        let (status, order, output) = ordered(&project, args);
+        assert_eq!(status, 0, "{args:?} {output}");
+        assert_eq!(order, "mode= tag=\n", "{args:?}");
+    }
+}
+
+#[test]
+fn parallel_workers_receive_true_and_false_flags_as_distinct_runs() {
+    let project = Project::new();
+    project.task("check", "build", BUILD, BUILD_RUN);
+    project.task(
+        "check",
+        "fan",
+        "parallel = true\nrequires = [{task='build', args={clean=true}}, {task='build', args={clean=false}}]",
+        "true",
+    );
+    let (status, order, output) = ordered(&project, &["fan", "build", "--clean", "fan"]);
+    assert_eq!(status, 0, "{output}");
+    let mut runs: Vec<_> = order.lines().collect();
+    runs.sort();
+    assert_eq!(runs, ["build Release clean=", "build Release clean=1"]);
+}
+
+#[test]
+fn a_failed_nested_requirement_prevents_all_parallel_workers() {
+    let project = Project::new();
+    project.task("check", "base", SIMPLE, "exit 9");
+    project.task("check", "nested", "requires = ['base']", "touch ran");
+    project.task("check", "sibling", SIMPLE, "touch ran");
+    project.task("check", "top", "requires = ['sibling', 'nested']\nparallel = true", "touch ran");
+    let (status, output) = project.run(&["top"]);
+    assert_eq!(status, 9, "{output}");
+    assert!(output.contains("[base] exit=9") && output.contains("[top] exit=9"), "{output}");
+    assert!(!project.dir.path("ran").exists());
 }
 
 #[test]
@@ -1374,6 +1666,40 @@ fn an_unguarded_task_reads_from_the_terminal() {
     assert!(text.contains("got yes"), "{text}");
     assert!(text.contains("[ask] exit=0"), "{text}");
     assert_eq!(status.code(), Some(0), "{text}");
+}
+
+#[test]
+fn explicit_idle_overrides_the_environment_then_the_default() {
+    let project = Project::new();
+    for (name, config) in [("normal", SIMPLE), ("custom", "idle = 12.5")] {
+        project.task("check", name, config, r#"echo "$CAIM_STALL_SECONDS""#);
+    }
+    for (name, env, expected) in [
+        ("normal", None, "180"),
+        ("normal", Some("75"), "75"),
+        ("custom", Some("75"), "12.5"),
+        ("custom", Some("bad"), "12.5"),
+    ] {
+        let mut command = project.x(&[name]);
+        if let Some(value) = env {
+            command.env("CAIM_STALL_SECONDS", value);
+        }
+        assert_eq!(run(&mut command), (0, format!("{expected}\n[{name}] exit=0\n")));
+    }
+}
+
+#[test]
+fn an_invalid_inherited_idle_prevents_even_the_lock_hook() {
+    let project = Project::new();
+    project.hook("hold", "touch locked");
+    project.task("check", "job", "lock = 'hold'", "touch ran");
+    for value in ["", "0", "-1", "NaN", "inf", "bad"] {
+        let (status, output) = run(project.x(&["job"]).env("CAIM_STALL_SECONDS", value));
+        assert_eq!(status, 78, "{value}: {output}");
+        assert!(output.contains("CAIM_STALL_SECONDS"), "{output}");
+        assert!(!project.dir.path("locked").exists());
+        assert!(!project.dir.path("ran").exists());
+    }
 }
 
 #[test]

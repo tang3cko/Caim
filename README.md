@@ -126,6 +126,10 @@ A hook is declared under `[hooks.<name>]` with its own `run`. A lock hook that f
 
 A command can declare progress sources while it runs by appending `log /absolute/path` or `dir /absolute/path` to the file named by `CAIM_DECLARED`. If a source disappears, Caim watches the nearest remaining directory and follows the source when it reappears, even if its parent directory was replaced.
 
+When a guarded command exits, Caim forwards the output already in its pipe. A background process can keep the pipe open indefinitely, so Caim closes the read end after forwarding those bytes. Have the command wait for background work whose output you need.
+
+If a reader falls behind, Caim buffers piped output and moves large backlogs to a temporary file. On interruption, stall or watch failure, Caim gives pending output up to one second to drain. If the reader remains blocked, the last lines, including the exit line, may be lost.
+
 ### Concurrency
 
 ```toml

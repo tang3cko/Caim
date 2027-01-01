@@ -2,6 +2,7 @@ use crate::concurrency::{self, Concurrency, Holder, Outcome};
 use crate::error::{BUSY, CANNOT_EXECUTE, CONFIG, Error, FAILED, NOT_FOUND, OK, Result, STALLED, USAGE, not_started};
 use crate::held::Held;
 use crate::native::{self, Ended, Report, RunPlan, StopStep, WatchPlan};
+use crate::output::{Output, WorkerOutput};
 use regex::Regex;
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -12,6 +13,7 @@ use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const STOP_STEPS: [StopStep; 2] =
     [StopStep { signal: libc::SIGTERM, grace: 20.0 }, StopStep { signal: libc::SIGKILL, grace: 20.0 }];
@@ -493,7 +495,7 @@ fn required_values(
 fn run_key(task: &str, values: &BTreeMap<String, String>) -> String {
     let mut key = task.to_string();
     for (name, value) in values {
-        key += &format!(" --{name}={}", value.replace('\\', "\\\\").replace('\n', "\\n"));
+        key += &format!(" --{name}={value:?}");
     }
     key
 }
@@ -502,10 +504,13 @@ fn command_line(task: &Task, values: &BTreeMap<String, String>) -> Vec<String> {
     let mut line = vec![task.name.clone()];
     for arg in &task.declaration.args {
         let value = values.get(&arg.name).map(String::as_str).unwrap_or_default();
-        if !arg.flag {
-            line.push(format!("--{}={value}", arg.name));
-        } else if !value.is_empty() {
+        if value.is_empty() && !arg.required && arg.default.is_none() {
+            continue;
+        }
+        if arg.flag {
             line.push(format!("--{}", arg.name));
+        } else {
+            line.push(format!("--{}={value}", arg.name));
         }
     }
     line
@@ -889,16 +894,18 @@ pub fn main(args: &[String]) -> i32 {
         return dry_run(&order);
     }
     let mut runner = Runner::new(root, project, hooks, &tasks);
+    let mut status = OK;
     for (task, values) in runs {
         if runner.done.contains(&run_key(&task.name, &values)) {
             continue;
         }
-        let status = runner.run(task, &values, false);
+        status = runner.run(task, &values, false);
         if status != OK {
-            return status;
+            break;
         }
     }
-    OK
+    runner.out.borrow().finish();
+    status
 }
 
 enum Reason {
@@ -939,15 +946,22 @@ impl Reason {
 }
 
 struct Out {
+    stdout: Output,
+    stderr: Output,
+    stopped: bool,
     ended_line: bool,
     held: Option<Held>,
 }
 
 impl Out {
+    fn finish(&self) {
+        let deadline = self.stopped.then(|| Instant::now() + Duration::from_secs(1));
+        self.stderr.drain(deadline);
+        self.stdout.drain(deadline);
+    }
+
     fn write(&self, bytes: &[u8]) {
-        let mut stdout = io::stdout();
-        let _ = stdout.write_all(bytes);
-        let _ = stdout.flush();
+        let _ = (&self.stdout).write_all(bytes);
     }
 
     fn task_output(&mut self, bytes: &[u8]) {
@@ -980,14 +994,12 @@ impl Out {
         if let Some(mut held) = self.held.take()
             && show
         {
-            let mut stdout = io::stdout();
-            let _ = held.write_to(&mut stdout);
-            let _ = stdout.flush();
+            let _ = held.write_to(&mut &self.stdout);
         }
     }
 
     fn message(&self, text: &str) {
-        eprintln!("{text}");
+        let _ = (&self.stderr).write_all(format!("{text}\n").as_bytes());
     }
 
     fn messages(&self, bytes: &[u8]) {
@@ -997,10 +1009,11 @@ impl Out {
     }
 
     fn waiting(&self, task: &str, group: &Concurrency, holders: &[Holder]) {
-        eprintln!("{task} waits: {} is held by {}", group.group, concurrency::describe(holders));
+        self.message(&format!("{task} waits: {} is held by {}", group.group, concurrency::describe(holders)));
     }
 
-    fn ended(&self, task: &str, status: i32, reason: &Reason) {
+    fn ended(&mut self, task: &str, status: i32, reason: &Reason) {
+        self.stopped |= matches!(reason, Reason::Interrupted | Reason::Stalled | Reason::Unavailable);
         self.write(format!("[{task}] exit={status}{}\n", reason.note()).as_bytes());
     }
 }
@@ -1073,30 +1086,29 @@ fn start_worker(executable: &Path, root: &Path, done: &str, args: &[String]) -> 
 fn prefixed(
     pipe: impl io::Read + Send + 'static,
     prefix: String,
-    to_stderr: bool,
+    output: Output,
     held: Option<std::sync::Arc<std::sync::Mutex<Held>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = io::BufReader::new(pipe);
-        let mut line = Vec::new();
+        let mut line = prefix.into_bytes();
+        let start = line.len();
         loop {
-            line.clear();
+            line.truncate(start);
             match io::BufRead::read_until(&mut reader, b'\n', &mut line) {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             }
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim_end_matches('\n');
-            let shown = if text.starts_with(&prefix) { format!("{text}\n") } else { format!("{prefix}{text}\n") };
+            if !line.ends_with(b"\n") {
+                line.push(b'\n');
+            }
+            let (prefix, bytes) = line.split_at(start);
+            let shown = if bytes.starts_with(prefix) { bytes } else { &line };
             if let Some(held) = &held {
-                held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(shown.as_bytes());
+                held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(shown);
                 continue;
             }
-            let _ = if to_stderr {
-                io::stderr().lock().write_all(shown.as_bytes())
-            } else {
-                io::stdout().lock().write_all(shown.as_bytes())
-            };
+            let _ = (&output).write_all(shown);
         }
     })
 }
@@ -1132,7 +1144,14 @@ impl<'a> Runner<'a> {
             .map(|text| text.lines().filter(|line| !line.is_empty()).map(String::from).collect())
             .unwrap_or_default();
         unsafe { std::env::remove_var(DONE) };
-        Runner { root, project, hooks, tasks, done, out: RefCell::new(Out { ended_line: true, held: None }), held }
+        let out = RefCell::new(Out {
+            stdout: Output::stdout(),
+            stderr: Output::stderr(),
+            stopped: false,
+            ended_line: true,
+            held: None,
+        });
+        Runner { root, project, hooks, tasks, done, out, held }
     }
 
     fn run_parallel(
@@ -1172,20 +1191,29 @@ impl<'a> Runner<'a> {
         let done = self.done.iter().cloned().collect::<Vec<_>>().join("\n");
         let queue = native::Queue::new().map_err(|_| (Reason::Unavailable, FAILED))?;
         let mut running = Vec::new();
-        let mut waiting = BTreeSet::new();
+        let mut waiting = BTreeMap::new();
         let result = (|| -> Result<()> {
             queue.termination()?;
             for (other, other_values, key) in &pending {
                 let args = command_line(other, other_values);
+                let (exited, until_exit) =
+                    io::pipe().map_err(|error| Error::io("create worker notification", error))?;
+                let exited = std::sync::Arc::new(exited);
                 let mut child = start_worker(&executable, &self.root, &done, &args)
                     .map_err(|error| Error::io(format!("start {}", other.name), error))?;
                 let pid = child.id() as i32;
                 let prefix = format!("[{}] ", other.name);
                 let held = other.declaration.quiet.then(std::sync::Arc::default);
-                let stdout = child.stdout.take().map(|pipe| prefixed(pipe, prefix.clone(), false, held.clone()));
-                let stderr = child.stderr.take().map(|pipe| prefixed(pipe, prefix, true, None));
+                let out = self.out.borrow();
+                let stdout = child.stdout.take().map(|pipe| {
+                    prefixed(WorkerOutput::new(pipe, exited.clone()), prefix.clone(), out.stdout.clone(), held.clone())
+                });
+                let stderr = child
+                    .stderr
+                    .take()
+                    .map(|pipe| prefixed(WorkerOutput::new(pipe, exited), prefix, out.stderr.clone(), None));
                 running.push((other.name.clone(), key.clone(), child, stdout, stderr, held));
-                waiting.insert(pid);
+                waiting.insert(pid, until_exit);
                 if !queue.process(pid)? {
                     waiting.remove(&pid);
                 }
@@ -1202,7 +1230,7 @@ impl<'a> Runner<'a> {
                 Error::Interrupted(signal) => (signal, Reason::Interrupted, 128 + signal),
                 _ => (libc::SIGTERM, Reason::Unavailable, FAILED),
             };
-            for pid in waiting {
+            for &pid in waiting.keys() {
                 unsafe { libc::kill(pid, signal) };
             }
             self.out.borrow().message(&format!("{}: {error}", task.name));
@@ -1214,20 +1242,24 @@ impl<'a> Runner<'a> {
                     .code()
                     .unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0))
             });
+            waiting.remove(&(child.id() as i32));
             for reader in [stdout, stderr].into_iter().flatten() {
                 let _ = reader.join();
             }
             if let Some(held) = held {
                 let mut held = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut stdout = io::stdout();
+                let out = self.out.borrow();
+                let mut stdout = &out.stdout;
                 let _ = if status == OK {
                     held.last_line().and_then(|line| stdout.write_all(&line))
                 } else {
                     held.write_to(&mut stdout)
                 };
-                let _ = stdout.flush();
             }
             self.done.insert(key);
+            if status == STALLED || status == FAILED {
+                self.out.borrow_mut().stopped = true;
+            }
             if status != OK && failed.is_none() {
                 failed = Some((Reason::Required(name), status));
             }
@@ -1291,7 +1323,7 @@ impl<'a> Runner<'a> {
         if task.declaration.parallel
             && let Err((reason, status)) = self.run_parallel(task, values)
         {
-            self.out.borrow().ended(name, status, &reason);
+            self.out.borrow_mut().ended(name, status, &reason);
             return status;
         }
         let tasks = self.tasks;
@@ -1303,7 +1335,7 @@ impl<'a> Runner<'a> {
                 Err((_, status)) => status,
             };
             if status != OK {
-                self.out.borrow().ended(name, status, &Reason::Required(other.name.clone()));
+                self.out.borrow_mut().ended(name, status, &Reason::Required(other.name.clone()));
                 return status;
             }
         }
@@ -1320,7 +1352,7 @@ impl<'a> Runner<'a> {
         let held = match acquired {
             Ok(Outcome::Held(held)) => held,
             Ok(Outcome::Busy { group, holders }) => {
-                let out = self.out.borrow();
+                let mut out = self.out.borrow_mut();
                 out.message(&format!(
                     "{name} did not start; {} is held by {}",
                     group.group,
@@ -1330,13 +1362,13 @@ impl<'a> Runner<'a> {
                 return BUSY;
             }
             Err(Error::Interrupted(signal)) => {
-                let out = self.out.borrow();
+                let mut out = self.out.borrow_mut();
                 out.message(&format!("{name} was interrupted while it waited for its concurrency groups"));
                 out.ended(name, 128 + signal, &Reason::Interrupted);
                 return 128 + signal;
             }
             Err(error) => {
-                let out = self.out.borrow();
+                let mut out = self.out.borrow_mut();
                 out.message(&format!("{name} did not start; {error}"));
                 out.ended(name, FAILED, &Reason::NotStarted);
                 return FAILED;
@@ -1440,6 +1472,9 @@ impl<'a> Runner<'a> {
             environment,
             ..RunPlan::default()
         };
+        if plan.inherit {
+            self.out.borrow().stdout.drain(None);
+        }
         let (mut status, reason) = self.supervise(name, &plan, Some(&registry));
         for hook in &task.declaration.after {
             match self.call_hook(task, values, hook, idle, Some((&channel, status))) {

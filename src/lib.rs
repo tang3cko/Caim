@@ -6,6 +6,7 @@ pub mod error;
 pub mod held;
 pub mod init;
 pub mod native;
+mod output;
 pub mod progress;
 pub mod script;
 pub mod sha256;
