@@ -122,7 +122,9 @@ A task needs only `run`, or `script` in its place: a string goes through `sh -c`
 | `human` | Marks a task a person runs rather than an agent | `false` |
 | `hidden` | Leaves the task out of `list` | `false` |
 
-A hook is declared under `[hooks.<name>]` with its own `run`. A lock hook that fails ends the run with its status; an after hook sees `CAIM_STATUS` and exits 0 to leave it, or with the status the run should end with. A command can also declare progress sources while it runs, by appending `log /absolute/path` or `dir /absolute/path` to the file `CAIM_DECLARED` names. A declared source that is removed, folder and all, is waited for again from the nearest folder still there, as one not yet made is, so a task may clear its own logs before it ends.
+A hook is declared under `[hooks.<name>]` with its own `run`. A lock hook that fails ends the run with its status. An after hook sees `CAIM_STATUS` and exits 0 to leave it unchanged, or with the status the run should end with. Each hook uses the task's stop steps and, when guarded, its own idle clock based on the task's idle interval and the hook's standard output. Hook diagnostics go to standard error. Interrupting Caim stops the active hook's process group or forwards the signal to all running parallel requirements and waits for them to finish stopping.
+
+A command can declare progress sources while it runs by appending `log /absolute/path` or `dir /absolute/path` to the file named by `CAIM_DECLARED`. If a source disappears, Caim watches the nearest remaining directory and follows the source when it reappears, even if its parent directory was replaced.
 
 ### Concurrency
 
