@@ -53,6 +53,7 @@ pub struct Declaration {
     #[serde(default = "default_true")]
     pub guard: bool,
     pub lock: Option<String>,
+    pub on_stall: Option<String>,
     #[serde(default)]
     pub after: Vec<String>,
     #[serde(default)]
@@ -205,7 +206,7 @@ fn check(name: &str, declaration: &Declaration, at: &str, hooks: &Commands) -> R
     for group in &declaration.concurrency {
         group.check().map_err(|problem| setup(format!("{at}: {problem}")))?;
     }
-    for hook in declaration.lock.iter().chain(&declaration.after) {
+    for hook in declaration.lock.iter().chain(&declaration.on_stall).chain(&declaration.after) {
         if !hooks.contains_key(hook) {
             return Err(setup(format!("{at}: no hook {hook} in [hooks]")));
         }
@@ -215,6 +216,9 @@ fn check(name: &str, declaration: &Declaration, at: &str, hooks: &Commands) -> R
     }
     if declaration.quiet && !declaration.guard {
         return Err(setup(format!("{at}: quiet holds the output, but guard = false gives the task the terminal")));
+    }
+    if declaration.on_stall.is_some() && !declaration.guard {
+        return Err(setup(format!("{at}: on_stall requires the stall guard")));
     }
     if let Some(stop) = &declaration.stop {
         if stop.is_empty() {
@@ -667,6 +671,9 @@ pub fn usage(task: &Task) -> String {
     if !task.declaration.guard {
         facts.push("no stall guard".into());
     }
+    if let Some(hook) = &task.declaration.on_stall {
+        facts.push(format!("runs the {hook} hook on a stall"));
+    }
     if task.declaration.quiet {
         facts.push("when required, shows its output only if it fails".into());
     }
@@ -763,6 +770,9 @@ fn dry_run(order: &[(&Task, BTreeMap<String, String>)]) -> i32 {
         }
         if let Some(lock) = &declaration.lock {
             println!("  lock hook: {lock}");
+        }
+        if let Some(hook) = &declaration.on_stall {
+            println!("  on_stall hook: {hook}");
         }
         if !declaration.after.is_empty() {
             println!("  after hooks: {}", declaration.after.join(", "));
@@ -1456,6 +1466,11 @@ impl<'a> Runner<'a> {
             registration: if guarded { parent_watchers } else { String::new() },
             defer: watchers,
             idle: guarded.then_some(idle),
+            on_stall: task.declaration.on_stall.as_ref().map(|name| native::StallHook {
+                command: self.hooks[name].clone(),
+                directory: Some(self.root.to_string_lossy().into_owned()),
+                environment: self.environment(task, values),
+            }),
             watch: if guarded {
                 WatchPlan {
                     logs: watch.logs.iter().map(at).collect(),

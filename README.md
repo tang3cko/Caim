@@ -13,7 +13,7 @@ Long builds, imports and test runs sometimes hang. A timeout either kills a run 
 - **A well-behaved supervisor.** Each run is a process group of its own; TERM, INT, HUP and QUIT stop it in steps; Ctrl-Z suspends the run and `fg` resumes it.
 - **Waiting without sleeping.** The scripts a task runs can wait on a process, a file or a log line through the same binary, by events, never a fixed delay, and check freshness stamps by SHA-256.
 - **Scripts in Lua.** `caim script FILE` runs a Lua script that waits on several processes and log lines at once, by events, with Lua built into the binary.
-- **Hooks.** A `lock` hook can hold a run back, and `after` hooks can change its status.
+- **Hooks.** A `lock` hook can hold a run back, `on_stall` can capture diagnostics before Caim stops a hung command, and `after` hooks can change its status.
 - **Bash and zsh completion.**
 
 ## Install
@@ -96,6 +96,8 @@ A run's stdout is the task's stdout and stderr, then one line, `[<task>] exit=N`
 
 Caim sets up no tools: tasks run in the environment caim was started in. With mise, activate it in the shell or run `mise exec -- caim <task>`.
 
+Keep sensitive values out of command lines. `--dry-run` shows command arguments and task argument values. For the task's `env` table it shows only the names. A failed `quiet` requirement replays its output, and a busy group reports the holder's task, PID and checkout path.
+
 ## Configuration
 
 A task needs only `run`, or `script` in its place: a string goes through `sh -c`, a list is the command and its arguments with no shell. A command with a `/` in it is a path from the project's root; it may be built by a task this one requires.
@@ -117,18 +119,55 @@ A task needs only `run`, or `script` in its place: a string goes through `sh -c`
 | `env` | Variables for this task's command alone | none |
 | `dir` | The directory inside the project the command runs in | the project's root |
 | `lock` | A hook that must succeed before the run starts | none |
+| `on_stall` | A [diagnostic hook](#stall-diagnostics) that runs once before Caim stops a stalled command. Requires the stall guard | none |
 | `after` | Hooks run after the command, each able to change its status | none |
 | `concurrency` | The groups the run holds | none |
 | `human` | Marks a task a person runs rather than an agent | `false` |
 | `hidden` | Leaves the task out of `list` | `false` |
 
-A hook is declared under `[hooks.<name>]` with its own `run`. A lock hook that fails ends the run with its status. An after hook sees `CAIM_STATUS` and exits 0 to leave it unchanged, or with the status the run should end with. Each hook uses the task's stop steps and, when guarded, its own idle clock based on the task's idle interval and the hook's standard output. Hook diagnostics go to standard error. Interrupting Caim stops the active hook's process group or forwards the signal to all running parallel requirements and waits for them to finish stopping.
+A hook is declared under `[hooks.<name>]` with its own `run`. A lock hook that fails ends the run with its status. An after hook sees `CAIM_STATUS` and exits 0 to leave it unchanged, or with the status the run should end with. Each lock or after hook uses the task's stop steps and, when guarded, its own idle clock based on the task's idle interval and the hook's standard output. Hook diagnostics go to standard error. Interrupting Caim stops the active hook's process group or forwards the signal to all running parallel requirements and waits for them to finish stopping.
 
 A command can declare progress sources while it runs by appending `log /absolute/path` or `dir /absolute/path` to the file named by `CAIM_DECLARED`. If a source disappears, Caim watches the nearest remaining directory and follows the source when it reappears, even if its parent directory was replaced.
 
 When a guarded command exits, Caim forwards the output already in its pipe. A background process can keep the pipe open indefinitely, so Caim closes the read end after forwarding those bytes. Have the command wait for background work whose output you need.
 
-If a reader falls behind, Caim buffers piped output and moves large backlogs to a temporary file. On interruption, stall or watch failure, Caim gives pending output up to one second to drain. If the reader remains blocked, the last lines, including the exit line, may be lost.
+If a reader falls behind, Caim buffers piped output and moves large backlogs to a temporary file. If the temporary file cannot accept more data, Caim keeps the unwritten bytes in memory until it can save them. On interruption, stall or watch failure, Caim gives pending output up to one second to drain. If the reader remains blocked, the last lines, including the exit line, may be lost.
+
+### Stall diagnostics
+
+On macOS, save this example as `caim.toml` and run `caim demo`. After two seconds of silence, the hook takes a five-second stack sample of `sleep` before Caim sends the first stop signal. The hook runs at the project root. `CAIM_PID` identifies the command Caim started. Use an argument list or shell `exec` to target the executable directly.
+
+```toml
+name = "example"
+
+[tasks.demo]
+run = ["sleep", "30"]
+idle = 2
+on_stall = "diagnose"
+
+[hooks.diagnose]
+run = 'sample "$CAIM_PID" 5 -file "stall-$CAIM_PID.txt"'
+```
+
+The hook is optional. It runs only when the command stalls. Caim skips it on an ordinary exit (including 124), an interrupt, a watch error or a stall in a lock or after hook. The hook gets the task arguments and Caim's environment. The command's own `env` entries stay with the command. Caim connects the hook's standard input to `/dev/null` and sends both output streams to standard error. Review any output and sample files before sharing them.
+
+Caim gives diagnostics up to 15 seconds in a separate process group. It kills any processes left in that group when the hook exits or the limit expires. A failed or timed-out hook produces a warning. Caim still follows the command's configured stop steps and reports a stall. Interrupting Caim during diagnostics cancels the hook and stops the command as an interrupted run.
+
+If your command handles `USR1` by writing a report, the hook can send `kill -USR1 "$CAIM_PID"` and wait for the report to finish. Caim starts the stop steps as soon as the hook returns.
+
+For `caim run`, pass a shell command in single quotes so the hook's shell expands `$CAIM_PID`. In Lua, `caim.run` accepts `on_stall` as a shell string or a list of arguments. Both run the diagnostic in the current directory.
+
+```sh
+caim run --idle 2 --output run.log --outcome result --step TERM:5 --step KILL:5 \
+  --on-stall 'echo "stalled pid $CAIM_PID"' -- sleep 30
+```
+
+```lua
+local reason, status = caim.run{
+  "sleep", "30", idle = 2, output = "run.log",
+  on_stall = {"sh", "-c", 'echo "stalled pid $CAIM_PID"'}
+}
+```
 
 ### Concurrency
 
@@ -153,6 +192,7 @@ Once an exclusive run is waiting, new shared runs wait too, even when a shared s
 |---|---|---|
 | `CAIM_TASK` | the command, hooks | the task's name |
 | `CAIM_ARG_<NAME>` | the command, hooks | each argument, upper-cased with `-` as `_` |
+| `CAIM_PID` | stall diagnostics | the PID of the stalled command |
 | `CAIM_STATUS`, `CAIM_STARTED` | after hooks | the status so far, and a file whose time marks the start |
 | `CAIM_DECLARED` | the command | the file to append progress sources to |
 | `CAIM_STALL_SECONDS` | the command | the idle time in effect |
@@ -196,7 +236,7 @@ caim first-exit --pid A --pid B [--guard S]   # the first of several exits; prin
 caim written FILE [GUARD]                     # a file is no longer empty
 caim line --match FILE REGEX [--pid P]        # a line matches; --after FILE GATE REGEX matches after a gate
 caim activity --pid P --idle S --log FILE     # watch a process caim did not start, by its progress
-caim run --idle S --output FILE --outcome FILE --step SIGNAL:SECONDS -- COMMAND
+caim run --idle S --output FILE --outcome FILE [--on-stall SHELL_COMMAND] --step SIGNAL:SECONDS -- COMMAND
 caim stop --group G --step TERM:20 --step KILL:20
 ```
 
@@ -245,7 +285,7 @@ return finished and code or 1
 | `caim.abs(PATH)` | The path made absolute against the current directory, with `.` and `..` resolved as text |
 | `caim.first{ pid, pid, ... }` | Waits for the first of several processes this script started to exit and returns its pid; `caim.exit(pid)` then gives its status |
 | `caim.stop(pid, { "TERM:20", "KILL:20" })` | Stops a process with `SIGNAL:SECONDS` steps, as `caim stop --pid` does; `true` when it is gone, `false` when it outlived the last step. The steps default to those shown |
-| `caim.run{ cmd, arg, ..., output = FILE, logs = {...}, dirs = {...}, idle = S, steps = {...}, env = {K = V} }` | Runs a command to its end under a stall guard, as `caim run` does: returns `"exit", status`, `"stall", status` after stopping it, or `"unavailable", status`. A run that TERM, INT, HUP or QUIT ended does not return: the script ends there with 128 plus the signal, after its deferred functions run; only in a deferred function, which cannot wait, does it return `"interrupted", signal`. `output`, required, starts empty, receives its output and is what the guard watches. `logs` and `dirs` are progress sources besides the output, as a task's `watch.logs` and `watch.dirs` are, for a command that writes its progress elsewhere; they may not exist yet, and relative paths are made absolute against the current directory, as `output` is. `idle` is the seconds without progress before it is stopped, by default the task's idle time (`CAIM_STALL_SECONDS`), else 180. Every coroutine of the script waits while it runs |
+| `caim.run{ cmd, arg, ..., output = FILE, logs = {...}, dirs = {...}, idle = S, on_stall = COMMAND, steps = {...}, env = {K = V} }` | Runs a command to its end under a stall guard, as `caim run` does: returns `"exit", status`, `"stall", status` after stopping it, or `"unavailable", status`. A run that TERM, INT, HUP or QUIT ended does not return: the script ends there with 128 plus the signal, after its deferred functions run; only in a deferred function, which cannot wait, does it return `"interrupted", signal`. `output`, required, starts empty, receives its output and is what the guard watches. `logs` and `dirs` are progress sources besides the output, as a task's `watch.logs` and `watch.dirs` are, for a command that writes its progress elsewhere; they may not exist yet, and relative paths are made absolute against the current directory, as `output` is. `idle` is the seconds without progress before it is stopped, by default the task's idle time (`CAIM_STALL_SECONDS`), else 180. See [stall diagnostics](#stall-diagnostics) for the optional command to run before stopping it. Every coroutine of the script waits while it runs |
 | `caim.defer(function)` | Runs the function when the script ends, last registered first, whatever ended it: the end of the chunk, a Lua error, `caim.usage`, or TERM, INT, HUP or QUIT, after which the script ends with 128 plus the signal. A deferred function cannot wait, but can use `caim.stop` and `caim.run`, which block rather than wait, so `caim.run{ "rm", "-rf", tmp, output = log, idle = 10 }` cleans up; one that fails is reported and the rest still run |
 | `caim.lines(FILE, REGEX)` | Iterates over the lines of the file that match the regular expression, giving the line and then each capture group; a file that does not exist has none |
 | `caim.verdict()` | A collector of case verdicts, below |

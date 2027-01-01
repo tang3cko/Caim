@@ -30,6 +30,7 @@ run = "echo hello"
 # env = { RUST_LOG = "info" }            # for this task's command alone
 # dir = "."                              # where the command runs, inside the project
 # lock = "ready"                         # a hook that must succeed first
+# on_stall = "diagnose"
 # after = ["report"]                     # hooks that may change the status
 # concurrency = "build"                  # or { group, mode, limit, scope, on_busy }
 # human = false                          # a task a person runs rather than an agent
@@ -43,6 +44,9 @@ run = "echo hello"
 #
 # [hooks.ready]
 # run = "true"
+#
+# [hooks.diagnose]
+# run = 'echo "stalled pid $CAIM_PID"'
 #
 # [hooks.report]
 # run = "exit $CAIM_STATUS"

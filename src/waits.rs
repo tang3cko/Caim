@@ -258,6 +258,13 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
             "--declared" if watching => plan.declarations = absolute(&next()?)?,
             "--output" if mode == "run" => launch.output = absolute(&next()?)?,
             "--outcome" if mode == "run" => launch.outcome = absolute(&next()?)?,
+            "--on-stall" if mode == "run" => {
+                let command = next()?;
+                if command.trim().is_empty() || launch.on_stall.is_some() {
+                    return Err(Error::Usage("--on-stall takes one nonempty shell command".into()));
+                }
+                launch.on_stall = Some(native::StallHook::shell(command));
+            }
             "--group" if mode == "stop" => group = Some(process_group(&next()?)?),
             "--step" if stopping => steps.push(stop_step(&next()?)?),
             "--ready" if watching => ready = next()?,
