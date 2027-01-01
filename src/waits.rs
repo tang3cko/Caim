@@ -56,19 +56,22 @@ fn wait_exit(pids: &[i32], guard: Option<f64>, first: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn wait_written(path: &str, guard: Option<f64>) -> Result<i32> {
+fn wait_written(clock: &mut dyn native::Clock, path: &str, guard: Option<f64>) -> Result<i32> {
     let file = File::open(path).map_err(|error| Error::io(format!("open {path}"), error))?;
     let queue = Queue::new()?;
     let _watch =
         queue.watch_file(&file, Interest::Written).map_err(|error| Error::io(format!("watch {path}"), error))?;
+    let deadline = guard.map(|seconds| clock.now() + seconds);
     loop {
         let size = file.metadata().map_err(|error| Error::io(format!("fstat {path}"), error))?.len();
         if size > 0 {
             return Ok(0);
         }
-        if queue.wait(guard)?.is_empty() {
+        let remaining = deadline.map(|end| (end - clock.now()).max(0.0));
+        if remaining == Some(0.0) {
             return Ok(timeout(&format!("{path} was still empty")));
         }
+        clock.wait(&queue, remaining)?;
     }
 }
 
@@ -209,7 +212,7 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
         return if mode == "exit" {
             wait_exit(&[process_id(&args[1])?], guard, false)
         } else {
-            wait_written(&args[1], guard)
+            wait_written(&mut native::Monotonic, &args[1], guard)
         };
     }
     if !MODES.contains(&mode) {
@@ -323,6 +326,36 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_that_leave_the_file_empty_do_not_extend_the_guard() {
+        struct Clock {
+            now: f64,
+            waits: Vec<Option<f64>>,
+        }
+        impl native::Clock for Clock {
+            fn now(&mut self) -> f64 {
+                self.now
+            }
+
+            fn wait(&mut self, _: &Queue, timeout: Option<f64>) -> Result<Vec<native::Event>> {
+                self.waits.push(timeout);
+                if self.waits.len() == 1 {
+                    self.now = 3.0;
+                    return Ok(vec![native::Event::Changed(native::Token(1))]);
+                }
+                self.now = 5.0;
+                Ok(Vec::new())
+            }
+        }
+        let path = std::env::temp_dir().join(format!("caim-written-{}", std::process::id()));
+        File::create_new(&path).unwrap();
+        let mut clock = Clock { now: 0.0, waits: Vec::new() };
+        let result = wait_written(&mut clock, path.to_str().unwrap(), Some(5.0));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), STALLED);
+        assert_eq!(clock.waits, [Some(5.0), Some(2.0)]);
+    }
 
     #[test]
     fn a_process_group_to_stop_is_two_or_more() {

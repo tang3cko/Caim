@@ -26,6 +26,18 @@ fn exit_and_first_exit() {
 }
 
 #[test]
+fn a_zero_guard_checks_the_current_file_before_expiring() {
+    let dir = TempDir::new();
+    let path = dir.text("log");
+    fs::write(&path, "").unwrap();
+    let (status, output) = run(caim().args(["written", &path, "0"]));
+    assert_eq!(status, 124, "{output}");
+    assert!(output.contains("still empty"), "{output}");
+    fs::write(&path, "ready").unwrap();
+    assert_eq!(run(caim().args(["written", &path, "0"])), (0, String::new()));
+}
+
+#[test]
 fn written_and_lines() {
     let dir = TempDir::new();
     let log = dir.path("log");
