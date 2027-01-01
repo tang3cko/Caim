@@ -157,6 +157,8 @@ If your command handles `USR1` by writing a report, the hook can send `kill -USR
 
 For `caim run`, pass a shell command in single quotes so the hook's shell expands `$CAIM_PID`. In Lua, `caim.run` accepts `on_stall` as a shell string or a list of arguments. Both run the diagnostic in the current directory.
 
+When a guarded task calls `caim.run` or `caim run`, the inner run decides whether its command has stalled. Its own progress sources, idle interval and stop steps apply. Put `on_stall` on the inner run to diagnose that command. The outer guard waits through the inner run's diagnostics and shutdown, then resumes with a fresh idle interval. An interrupt still stops the active run. A plain `caim.spawn` leaves the task's guard in charge.
+
 ```sh
 caim run --idle 2 --output run.log --outcome result --step TERM:5 --step KILL:5 \
   --on-stall 'echo "stalled pid $CAIM_PID"' -- sleep 30
@@ -196,9 +198,10 @@ Once an exclusive run is waiting, new shared runs wait too, even when a shared s
 | `CAIM_STATUS`, `CAIM_STARTED` | after hooks | the status so far, and a file whose time marks the start |
 | `CAIM_DECLARED` | the command | the file to append progress sources to |
 | `CAIM_STALL_SECONDS` | the command | the idle time in effect |
-| `CAIM_WATCHERS`, `CAIM_LAUNCH_REGISTRY`, `CAIM_HELD` | the command | for a caim, or a launched app, the command starts |
+| `CAIM_WATCHERS` | the command | the directory where nested supervisors register until they finish |
+| `CAIM_LAUNCH_REGISTRY`, `CAIM_HELD` | the command | for a caim, or a launched app, the command starts |
 
-Caim reads `CAIM_ROOT`, `CAIM_LOCK_DIR`, `CAIM_STALL_SECONDS`, `XDG_CACHE_HOME` and `TMPDIR`.
+Caim reads `CAIM_ROOT`, `CAIM_LOCK_DIR`, `CAIM_STALL_SECONDS`, `CAIM_WATCHERS`, `XDG_CACHE_HOME` and `TMPDIR`. Tasks, `caim run` and Lua's `caim.run` use a writable temporary directory for their own watcher registrations. With `caim run --defer DIR`, Caim uses the supplied directory for nested supervisors and leaves that directory in place.
 
 ## Exit status
 
