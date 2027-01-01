@@ -466,7 +466,8 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
     caim.set(
         "run",
         lua.create_function(move |_, spec: Table| {
-            let plan = run_plan(&spec, std::env::var("CAIM_STALL_SECONDS").ok().as_deref())?;
+            let mut plan = run_plan(&spec, std::env::var("CAIM_STALL_SECONDS").ok().as_deref())?;
+            plan.registration = std::env::var("CAIM_WATCHERS").unwrap_or_default();
             let idle = plan.idle.unwrap_or(crate::progress::STALL_SECONDS);
             File::create(&plan.output)
                 .map_err(|error| mlua::Error::runtime(format!("run: {}: {error}", plan.output)))?;
