@@ -1569,6 +1569,40 @@ fn an_unguarded_task_reads_from_the_terminal() {
 }
 
 #[test]
+fn explicit_idle_overrides_the_environment_then_the_default() {
+    let project = Project::new();
+    for (name, config) in [("normal", SIMPLE), ("custom", "idle = 12.5")] {
+        project.task("check", name, config, r#"echo "$CAIM_STALL_SECONDS""#);
+    }
+    for (name, env, expected) in [
+        ("normal", None, "180"),
+        ("normal", Some("75"), "75"),
+        ("custom", Some("75"), "12.5"),
+        ("custom", Some("bad"), "12.5"),
+    ] {
+        let mut command = project.x(&[name]);
+        if let Some(value) = env {
+            command.env("CAIM_STALL_SECONDS", value);
+        }
+        assert_eq!(run(&mut command), (0, format!("{expected}\n[{name}] exit=0\n")));
+    }
+}
+
+#[test]
+fn an_invalid_inherited_idle_prevents_even_the_lock_hook() {
+    let project = Project::new();
+    project.hook("hold", "touch locked");
+    project.task("check", "job", "lock = 'hold'", "touch ran");
+    for value in ["", "0", "-1", "NaN", "inf", "bad"] {
+        let (status, output) = run(project.x(&["job"]).env("CAIM_STALL_SECONDS", value));
+        assert_eq!(status, 78, "{value}: {output}");
+        assert!(output.contains("CAIM_STALL_SECONDS"), "{output}");
+        assert!(!project.dir.path("locked").exists());
+        assert!(!project.dir.path("ran").exists());
+    }
+}
+
+#[test]
 fn a_task_declares_its_idle_time_and_stop_steps() {
     let project = Project::new();
     project.task(

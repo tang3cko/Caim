@@ -469,6 +469,25 @@ fn first_is_the_first_of_several_to_exit() {
 }
 
 #[test]
+fn stop_returns_false_for_a_survivor_and_true_once_reaped() {
+    let dir = TempDir::new();
+    let source = format!(
+        r#"
+        local pid = {}
+        assert(caim.line(caim.args.dir .. "/alpha.log", "^ready$", pid))
+        print(caim.stop(pid, {{ "TERM:0" }}))
+        print(caim.stop(pid, {{ "KILL:5" }}))
+        print(caim.exit(pid))
+        print(caim.stop(pid))
+        "#,
+        blocked_child(&dir, "alpha")
+    );
+    let (status, output) = run(&mut script(&dir, &source));
+    assert_eq!(status, 0, "{output}");
+    assert!(output.ends_with("false\ntrue\n137\ntrue\n"), "{output}");
+}
+
+#[test]
 fn stop_escalates_through_its_steps() {
     let dir = TempDir::new();
     let source = format!(
@@ -807,6 +826,29 @@ fn script_is_not_a_task_name() {
     fs::write(dir.path("caim.toml"), "name = \"case\"\n[tasks.script]\nrun = \"true\"\n").unwrap();
     let (status, output) = run(caim().arg("list").env("CAIM_ROOT", &dir.0));
     assert_eq!(status, 78, "{output}");
+}
+
+#[test]
+fn an_interrupted_deferred_run_returns_the_signal_and_preserves_cleanup_order() {
+    let dir = TempDir::new();
+    fifo(&dir, "started.fifo");
+    let source = r#"
+        local dir = caim.args.dir
+        caim.defer(function() print("last") end)
+        caim.defer(function()
+            print(caim.run{ "sh", "-c", "echo $$ > '" .. dir .. "/started.fifo'; exec tail -f /dev/null",
+                            output = dir .. "/cleanup.log", idle = 30 })
+        end)
+        caim.defer(function() print("first") end)
+        return 7
+    "#;
+    let child = spawn(&mut script(&dir, source));
+    let pid = fs::read_to_string(dir.path("started.fifo")).unwrap().trim().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, format!("first\ninterrupted\t{}\nlast\n", libc::SIGINT).as_bytes());
+    assert!(!alive(pid));
 }
 
 #[test]

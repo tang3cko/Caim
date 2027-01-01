@@ -512,6 +512,20 @@ mod supervised {
     }
 
     #[test]
+    fn an_unguarded_run_waits_without_a_deadline_until_its_child_exits() {
+        let dir = TempDir::new();
+        let mut plan = quiet_command(&dir, &[]);
+        plan.idle = None;
+        let (waiting, steps, run) = start(plan);
+        assert_eq!(waiting.recv().unwrap(), None);
+        steps.send(Step::Advance(86400.0)).unwrap();
+        assert_eq!(waiting.recv().unwrap(), None);
+        fs::write(dir.path("finish.fifo"), "done\n").unwrap();
+        while steps.send(Step::Deliver).is_ok() && waiting.recv().is_ok() {}
+        assert_eq!(run.join().unwrap(), Ended::Exit(0));
+    }
+
+    #[test]
     fn a_run_kept_busy_by_a_declared_log_alone_is_not_stalled() {
         let dir = TempDir::new();
         let (waiting, steps, run) = start(quiet_command(&dir, &["run.log", "editor.log"]));
