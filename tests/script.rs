@@ -492,6 +492,28 @@ fn a_deferred_function_cannot_wait_and_a_failing_one_does_not_stop_the_rest() {
 }
 
 #[test]
+fn a_deferred_invoke_fails_before_starting_the_task() {
+    let project = TempDir::new();
+    let tasks = r#"name = "case"
+[tasks.mark]
+run = ["touch", "ran"]
+"#;
+    fs::write(project.path("caim.toml"), tasks).unwrap();
+    let source = r#"
+        caim.defer(function() print("still ran") end)
+        caim.defer(function() caim.invoke("mark") end)
+        return 7
+    "#;
+    let (status, output) = run(script(&project, source)
+        .env("CAIM_ROOT", &project.0)
+        .env("CAIM_LOCK_DIR", project.path("locks"))
+        .current_dir(&project.0));
+    assert_eq!(status, 7, "{output}");
+    assert!(output.contains("cannot wait") && output.contains("still ran"), "{output}");
+    assert!(!project.path("ran").exists(), "{output}");
+}
+
+#[test]
 fn a_termination_signal_after_a_run_still_runs_the_deferred_functions() {
     let dir = TempDir::new();
     let source = format!(

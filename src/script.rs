@@ -17,9 +17,12 @@ pub const MODE: &str = "script";
 const PRELUDE: &str = r#"
 local start_task, mark = ...
 local yield = coroutine.yield
-local function wait(...)
-  if not coroutine.isyieldable() then error("a deferred function cannot wait", 3) end
+local function begin_wait()
+  if not coroutine.isyieldable() then error("a deferred function cannot wait", 4) end
   if mark then mark() end
+end
+local function wait(...)
+  begin_wait()
   return yield(...)
 end
 function caim.exit(pid) return wait("exit", pid) end
@@ -27,7 +30,10 @@ function caim.first(pids) return wait("first", pids) end
 function caim.line(path, pattern, pid) return wait("line", path, pattern, pid) end
 function caim.join(id) return wait("join", id) end
 function caim.usage(message) return wait("usage", message) end
-function caim.invoke(name, args) return caim.exit(start_task(name, args)) end
+function caim.invoke(name, args)
+  begin_wait()
+  return yield("exit", start_task(name, args))
+end
 
 local run = caim.run
 function caim.run(spec)
