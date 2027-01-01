@@ -269,6 +269,16 @@ impl Sources {
         Ok(())
     }
 
+    pub(super) fn unread(&self, id: usize) -> u64 {
+        let source = &self.sources[id];
+        source
+            .log
+            .as_ref()
+            .map(LogFollower::unread)
+            .or_else(|| source.appended.as_ref().map(Appended::unread))
+            .unwrap_or(0)
+    }
+
     pub fn service(&mut self, queue: &Queue, id: usize, budget: u64) -> Result<(bool, bool)> {
         self.attach(queue, id)?;
         let source = &mut self.sources[id];

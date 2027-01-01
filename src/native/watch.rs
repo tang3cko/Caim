@@ -274,45 +274,55 @@ fn watch_inner(
                  sources: &mut Sources,
                  stream: &mut Option<&mut Stream<'_>>|
      -> Result<Outcome> {
-        let mut progress = std::mem::take(&mut pending.handover);
         if everything {
+            if absorb(queue.wait(Some(0.0))?, pending, sources) {
+                return Ok(Outcome::Exited);
+            }
             pending.dirty.extend(0..sources.len());
             pending.stream |= stream.is_some();
         }
-        let mut read_stream = false;
-        loop {
-            if pending.stream && !read_stream {
-                read_stream = true;
-                let (step, more) = match stream.as_deref_mut() {
-                    Some(stream) => stream.read(READ_BUDGET)?,
-                    None => (false, false),
-                };
-                progress |= step;
-                pending.stream = more;
-            } else if let Some(&id) = pending.dirty.iter().next() {
-                let (step, more) = sources.service(queue, id, READ_BUDGET)?;
-                progress |= step;
-                if !more {
-                    pending.dirty.remove(&id);
+        let mut progress = std::mem::take(&mut pending.handover);
+        if pending.stream
+            && let Some(stream) = stream.as_deref_mut()
+        {
+            let (step, more) = stream.read(READ_BUDGET)?;
+            progress |= step;
+            pending.stream = more;
+            if absorb(queue.wait(Some(0.0))?, pending, sources) {
+                return Ok(Outcome::Exited);
+            }
+        }
+        for id in std::mem::take(&mut pending.dirty) {
+            let (step, mut more) = sources.service(queue, id, READ_BUDGET)?;
+            progress |= step;
+            let mut remaining = sources.unread(id);
+            while everything && !progress && more && remaining > 0 {
+                if absorb(queue.wait(Some(0.0))?, pending, sources) {
+                    return Ok(Outcome::Exited);
                 }
-            } else {
-                break;
+                let budget = remaining.min(READ_BUDGET);
+                (progress, more) = sources.service(queue, id, budget)?;
+                remaining -= budget;
+            }
+            if more {
+                pending.dirty.insert(id);
             }
             if absorb(queue.wait(Some(0.0))?, pending, sources) {
                 return Ok(Outcome::Exited);
             }
-            progress |= std::mem::take(&mut pending.handover);
         }
+        progress |= std::mem::take(&mut pending.handover);
         Ok(if progress { Outcome::Progress } else { Outcome::Quiet })
     };
 
     loop {
         let now = clock_source.now();
-        let timeout = if pending.stream || (job.is_some() && (pending.suspend || pending.child)) {
-            Some(0.0)
-        } else {
-            clock.as_ref().map(|clock| clock.remaining(now))
-        };
+        let timeout =
+            if pending.stream || !pending.dirty.is_empty() || (job.is_some() && (pending.suspend || pending.child)) {
+                Some(0.0)
+            } else {
+                clock.as_ref().map(|clock| clock.remaining(now))
+            };
         let mut events = clock_source.wait(queue, timeout)?;
         let mut resumed = false;
         loop {

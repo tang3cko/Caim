@@ -356,6 +356,38 @@ mod clocked {
     }
 
     #[test]
+    fn a_busy_log_returns_to_the_clock_between_read_budgets() {
+        let dir = TempDir::new();
+        let log = dir.path("run.log");
+        fs::write(&log, "").unwrap();
+        let run = Run::start(10.0, logs(&[dir.text("run.log")]));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        append(&log, &vec![b' '; caim::native::READ_BUDGET as usize]);
+        append(&log, b"done\n");
+        run.step(Step::Deliver);
+        assert_eq!(run.waits(), Some(Some(0.0)));
+        run.step(Step::Advance(4.0));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+
+    #[test]
+    fn a_deadline_scan_includes_late_chunks_of_an_existing_log() {
+        let dir = TempDir::new();
+        let log = dir.path("run.log");
+        fs::write(&log, "").unwrap();
+        let run = Run::start(10.0, logs(&[dir.text("run.log")]));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        append(&log, &vec![b' '; 3 * caim::native::READ_BUDGET as usize]);
+        append(&log, b"done\n");
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+
+    #[test]
     fn a_new_kind_of_line_restarts_the_idle_time() {
         let dir = TempDir::new();
         let log = dir.path("run.log");
