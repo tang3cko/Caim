@@ -495,7 +495,7 @@ fn required_values(
 fn run_key(task: &str, values: &BTreeMap<String, String>) -> String {
     let mut key = task.to_string();
     for (name, value) in values {
-        key += &format!(" --{name}={}", value.replace('\\', "\\\\").replace('\n', "\\n"));
+        key += &format!(" --{name}={value:?}");
     }
     key
 }
@@ -504,10 +504,13 @@ fn command_line(task: &Task, values: &BTreeMap<String, String>) -> Vec<String> {
     let mut line = vec![task.name.clone()];
     for arg in &task.declaration.args {
         let value = values.get(&arg.name).map(String::as_str).unwrap_or_default();
-        if !arg.flag {
-            line.push(format!("--{}={value}", arg.name));
-        } else if !value.is_empty() {
+        if value.is_empty() && !arg.required && arg.default.is_none() {
+            continue;
+        }
+        if arg.flag {
             line.push(format!("--{}", arg.name));
+        } else {
+            line.push(format!("--{}={value}", arg.name));
         }
     }
     line

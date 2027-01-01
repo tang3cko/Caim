@@ -908,6 +908,70 @@ fn a_task_runs_once_for_each_set_of_arguments() {
 }
 
 #[test]
+fn argument_values_that_look_like_options_do_not_merge_runs() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "pair",
+        "description = 'pair'\n[[args]]\nname = 'a'\nhelp = 'h'\n[[args]]\nname = 'b'\nhelp = 'h'\n",
+        r#"echo "$CAIM_ARG_A|$CAIM_ARG_B" >> "$ORDER""#,
+    );
+    project.task(
+        "check",
+        "fan",
+        "description = 'fan'\nparallel = true\n\
+         requires = [{ task = 'pair', args = { a = 'x --b=y', b = 'z' } }, \
+                     { task = 'pair', args = { a = 'x', b = 'y --b=z' } }]\n",
+        "true",
+    );
+    let args = ["pair", "--a=x --b=y", "--b=z", "pair", "--a=x", "--b=y --b=z", "pair", "--a=x --b=y", "--b=z"];
+    let (status, order, output) = ordered(&project, &args);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(order, "x --b=y|z\nx|y --b=z\n");
+
+    let (status, stdout, stderr) = split(project.x(&["--dry-run"]).args(args));
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout.lines().filter(|line| *line == "pair").count(), 2, "{stdout}");
+
+    let (status, order, output) = ordered(&project, &["fan"]);
+    assert_eq!(status, 0, "{output}");
+    let mut pairs: Vec<_> = order.lines().collect();
+    pairs.sort();
+    assert_eq!(pairs, ["x --b=y|z", "x|y --b=z"]);
+}
+
+#[test]
+fn parallel_requirements_distinguish_omitted_choices_from_empty_arguments() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "build",
+        "description = 'build'\n[[args]]\nname = 'mode'\nhelp = 'h'\nchoices = ['a', 'b']\n\
+         [[args]]\nname = 'tag'\nhelp = 'h'\ndefault = 'latest'\n",
+        r#"echo "mode=$CAIM_ARG_MODE tag=$CAIM_ARG_TAG" >> "$ORDER""#,
+    );
+    for (name, parallel) in [("serial", false), ("fan", true)] {
+        project.task(
+            "check",
+            name,
+            &format!(
+                "description = 'top'\nparallel = {parallel}\n\
+                 requires = [{{ task = 'build', args = {{ tag = '' }} }}]\n"
+            ),
+            "true",
+        );
+    }
+    let (status, order, output) = ordered(&project, &["build", "--mode="]);
+    assert_eq!(status, 64, "{output}");
+    assert_eq!(order, "");
+    for args in [&["build", "--tag="][..], &["serial"], &["fan"]] {
+        let (status, order, output) = ordered(&project, args);
+        assert_eq!(status, 0, "{args:?} {output}");
+        assert_eq!(order, "mode= tag=\n", "{args:?}");
+    }
+}
+
+#[test]
 fn parallel_requirements_get_their_arguments() {
     let project = Project::new();
     project.task("check", "build", BUILD, BUILD_RUN);
