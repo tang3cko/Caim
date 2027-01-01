@@ -82,6 +82,22 @@ fn written_and_lines() {
 }
 
 #[test]
+fn a_split_gate_and_partial_match_respect_exit_and_guard_order() {
+    let dir = TempDir::new();
+    let path = dir.text("lines");
+    fs::write(&path, format!("{}\nGATE\nREADY", "x".repeat(65533))).unwrap();
+    let mut producer = Waiting::start();
+    let pid = producer.pid_text();
+    let args = ["line", "--after", &path, "^GATE$", "^READY$", "--pid", &pid, "--guard", "0"];
+    assert_eq!(run(caim().args(args)).0, 124);
+    producer.stop();
+    assert_eq!(producer.reap(), 0);
+    assert_eq!(run(caim().args(args)), (1, format!("exit {pid}\n")));
+    append(&dir.path("lines"), b"\n");
+    assert_eq!(run(caim().args(args)), (0, "match 0\n".into()));
+}
+
+#[test]
 fn line_gate_strict() {
     let dir = TempDir::new();
     let mut producer = Waiting::start();
@@ -210,6 +226,18 @@ fn stop_steps() {
 }
 
 #[test]
+fn stop_reports_a_process_that_outlives_its_last_step() {
+    let mut ignores = Waiting::shell("trap '' TERM; echo trapped; read -r stop", true);
+    assert_eq!(stdout_line(ignores.child.stdout.as_mut().unwrap()), "trapped\n");
+    let (status, output) = run(caim().args(["stop", "--pid", &ignores.pid_text(), "--step", "TERM:0"]));
+    assert_eq!(status, 124, "{output}");
+    assert!(output.contains("outlived TERM") && output.contains(&ignores.pid_text()), "{output}");
+    assert!(alive(ignores.pid()));
+    ignores.stop();
+    assert_eq!(ignores.reap(), 0);
+}
+
+#[test]
 fn stop_counts_a_zombie_as_gone() {
     let mut zombie = Waiting::shell("IFS= read -r stop", true);
     zombie.stop();
@@ -218,6 +246,30 @@ fn stop_counts_a_zombie_as_gone() {
     assert_eq!(status, 0, "{output}");
     assert!(!output.contains("[stop]"), "{output}");
     assert_eq!(zombie.reap(), 0);
+}
+
+#[test]
+fn guards_allow_zero_but_idle_must_be_positive() {
+    let dir = TempDir::new();
+    let path = dir.text("ready");
+    fs::write(&path, "ready\n").unwrap();
+    let mut values = vec!["-1", "NaN", "inf", "2147483648", "wrong", ""];
+    for seconds in &values {
+        for args in [vec!["written", &path, seconds], vec!["line", "--match", &path, "ready", "--guard", seconds]] {
+            let (status, output) = run(caim().args(&args));
+            assert_eq!(status, 64, "{args:?} {output}");
+            assert!(output.contains("invalid seconds"), "{output}");
+        }
+    }
+    for seconds in ["0", "0.001", "2147483647"] {
+        assert_eq!(run(caim().args(["written", &path, seconds])).0, 0);
+    }
+    values.push("0");
+    for seconds in values {
+        let (status, output) = run(caim().args(["activity", "--pid", "1", "--log", &path, "--idle", seconds]));
+        assert_eq!(status, 64, "{seconds} {output}");
+        assert!(output.contains("invalid seconds"), "{output}");
+    }
 }
 
 #[test]
@@ -236,6 +288,14 @@ fn cli_usage() {
         vec!["first-exit", "--pid", "1", "--pid", "1"],
         vec!["line"],
         vec!["exit", "0"],
+        vec!["exit", "2147483648"],
+        vec!["exit", "-1"],
+        vec!["exit", "bad"],
+        vec!["written"],
+        vec!["written", &result, "1", "2"],
+        vec!["line", "--after", &result, "^start$"],
+        vec!["line", "--match", &result, "ok", "--pid"],
+        vec!["run", "--output", ""],
         vec!["written", &result, "nan"],
         vec!["run", "--idle", "180", "--output", &log],
         vec!["line", "--match", &result, "("],
@@ -370,6 +430,53 @@ fn run_empties_the_outcome_when_it_begins() {
     assert_eq!(status, 0, "{output}");
     assert_eq!(fs::read_to_string(dir.path("out.log")).unwrap(), "empty\n");
     assert_eq!(fs::read_to_string(dir.path("outcome")).unwrap(), "exit 0\n");
+}
+
+#[test]
+fn run_reaps_the_child_and_unregisters_on_interrupt_or_watch_failure() {
+    for signal in [Some(libc::SIGTERM), Some(libc::SIGINT), Some(libc::SIGHUP), Some(libc::SIGQUIT), None] {
+        let dir = TempDir::new();
+        fs::write(dir.path("ready"), "").unwrap();
+        let ready = if signal.is_some() { "ready" } else { "missing/ready" };
+        let mut watcher = spawn(caim().current_dir(&dir.0).args([
+            "run",
+            "--idle",
+            "30",
+            "--output",
+            "out",
+            "--outcome",
+            "outcome",
+            "--register",
+            "registry",
+            "--ready",
+            ready,
+            "--step",
+            "TERM:5",
+            "--",
+            "tail",
+            "-f",
+            "/dev/null",
+        ]));
+        let pid = stdout_line(watcher.stdout.as_mut().unwrap());
+        let child = pid.trim().strip_prefix("[run] pid ").unwrap().parse().unwrap();
+        let registration = dir.path(&format!("registry/{}", watcher.id()));
+        let (expected, reason) = if let Some(signal) = signal {
+            written(&dir.path("ready"));
+            assert!(registration.exists());
+            assert_eq!(unsafe { libc::kill(watcher.id() as i32, signal) }, 0);
+            (128 + signal, format!("interrupted {signal}"))
+        } else {
+            (125, "unavailable".to_string())
+        };
+        let (status, output) = finish(watcher);
+        assert_eq!(status, expected, "{reason} {output}");
+        assert!(!alive(child), "{reason} left pid {child}");
+        assert!(!registration.exists(), "{reason} left a registration");
+        assert_eq!(fs::read_to_string(dir.path("outcome")).unwrap(), format!("{reason} status=143\n"));
+        if signal.is_none() {
+            assert!(output.contains("missing/ready"), "{output}");
+        }
+    }
 }
 
 #[test]

@@ -366,6 +366,15 @@ mod tests {
     }
 
     #[test]
+    fn stop_steps_validate_signal_and_grace_independently() {
+        for text in ["BOGUS:1", "TERM", "TERM:", "TERM:-1", "TERM:NaN", "TERM:inf", "TERM:2147483648"] {
+            assert!(stop_step(text).is_err(), "{text}");
+        }
+        let step = stop_step("TERM:0").unwrap();
+        assert_eq!((step.signal, step.grace), (libc::SIGTERM, 0.0));
+    }
+
+    #[test]
     fn a_process_group_to_stop_is_two_or_more() {
         for text in ["1", "0", "-1", "-42"] {
             assert!(process_group(text).is_err(), "{text}");
