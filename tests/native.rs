@@ -512,6 +512,30 @@ mod supervised {
     }
 
     #[test]
+    fn a_hung_diagnostic_has_its_own_absolute_deadline() {
+        let dir = TempDir::new();
+        let mut plan = quiet_command(&dir, &[]);
+        let marker = dir.path("running");
+        fs::write(&marker, "").unwrap();
+        plan.on_stall = Some(caim::native::StallHook {
+            directory: Some(dir.text("")),
+            ..caim::native::StallHook::shell("trap '' TERM; echo $$ > running; exec sleep 30".into())
+        });
+        let (waiting, steps, handle) = start(plan);
+        assert_eq!(waiting.recv().unwrap(), Some(10.0));
+        steps.send(Step::Advance(10.0)).unwrap();
+        assert_eq!(waiting.recv().unwrap(), Some(15.0));
+        written(&marker);
+        let pid = fs::read_to_string(marker).unwrap().trim().parse().unwrap();
+        assert!(alive(pid));
+        steps.send(Step::Advance(14.0)).unwrap();
+        assert_eq!(waiting.recv().unwrap(), Some(1.0));
+        steps.send(Step::Advance(1.0)).unwrap();
+        assert_eq!(handle.join().unwrap(), Ended::Stall(Some(143)));
+        assert!(!alive(pid));
+    }
+
+    #[test]
     fn an_unguarded_run_waits_without_a_deadline_until_its_child_exits() {
         let dir = TempDir::new();
         let mut plan = quiet_command(&dir, &[]);

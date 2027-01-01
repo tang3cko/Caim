@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -132,6 +132,59 @@ pub fn stop(group: i32, pids: &[i32], steps: &[StopStep], out: &mut dyn Write) -
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct StallHook {
+    pub command: Vec<String>,
+    pub directory: Option<String>,
+    pub environment: Vec<(String, String)>,
+}
+
+impl StallHook {
+    pub fn shell(command: String) -> Self {
+        Self { command: vec!["/bin/sh".into(), "-c".into(), command], ..Self::default() }
+    }
+
+    fn run(&self, target: i32, queue: &Queue, clock: &mut dyn Clock) -> Result<()> {
+        let mut environment = self.environment.clone();
+        environment.push(("CAIM_PID".into(), target.to_string()));
+        let plan = RunPlan {
+            command: self.command.clone(),
+            directory: self.directory.clone(),
+            environment,
+            inherit_stderr: true,
+            ..RunPlan::default()
+        };
+        let pid = launch(&plan, Some(libc::STDERR_FILENO))?;
+        let result = Self::wait(pid, queue, clock);
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let status = reap(pid, true);
+        result?;
+        match status {
+            Some(0) => Ok(()),
+            Some(code) => Err(Error::Unavailable(format!("exit {code}"))),
+            None => Err(Error::Unavailable("could not reap the diagnostic command".into())),
+        }
+    }
+
+    fn wait(pid: i32, queue: &Queue, clock: &mut dyn Clock) -> Result<()> {
+        const LIMIT: f64 = 15.0;
+        let deadline = clock.now() + LIMIT;
+        if !queue.process(pid)? {
+            return Ok(());
+        }
+        loop {
+            let remaining = deadline - clock.now();
+            if remaining <= 0.0 {
+                return Err(Error::Unavailable(format!("exceeded {LIMIT} s")));
+            }
+            let events = clock.wait(queue, Some(remaining))?;
+            if events.contains(&super::Event::Exited(pid)) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RunPlan {
     pub command: Vec<String>,
     pub output: String,
@@ -140,6 +193,7 @@ pub struct RunPlan {
     pub registration: String,
     pub defer: String,
     pub idle: Option<f64>,
+    pub on_stall: Option<StallHook>,
     pub watch: WatchPlan,
     pub steps: Vec<StopStep>,
     pub directory: Option<String>,
@@ -179,17 +233,20 @@ pub fn spawn(plan: &RunPlan) -> Result<i32> {
 }
 
 fn start(plan: &RunPlan) -> Result<(i32, Option<OwnedFd>)> {
-    let environment = environment(plan)?;
     let pipe = if plan.capture && !plan.inherit { Some(output_pipe()?) } else { None };
+    let pid = launch(plan, pipe.as_ref().map(|(_, write)| write.as_raw_fd()))?;
+    Ok((pid, pipe.map(|(read, _)| read)))
+}
+
+fn launch(plan: &RunPlan, output: Option<RawFd>) -> Result<i32> {
+    let environment = environment(plan)?;
     let name = plan.command.first().ok_or_else(|| Error::Usage("no command".into()))?;
     let path = plan.environment.iter().find(|(key, _)| key == "PATH").map(|(_, value)| value.as_str());
     let program = resolve(name, path, plan.directory.as_deref().map(Path::new)).map_err(|errno| {
         let error = io::Error::from_raw_os_error(errno);
         Error::Start(errno, format!("start {name}: {error}"))
     })?;
-    let pid =
-        os::start(plan, &program.to_string_lossy(), pipe.as_ref().map(|(_, write)| write.as_raw_fd()), &environment)?;
-    Ok((pid, pipe.map(|(read, _)| read)))
+    os::start(plan, &program.to_string_lossy(), output, &environment)
 }
 
 pub fn resolve(program: &str, path: Option<&str>, directory: Option<&Path>) -> std::result::Result<PathBuf, i32> {
@@ -411,7 +468,16 @@ pub fn supervise_on(clock: &mut dyn Clock, plan: &RunPlan, report: Report<'_>) -
         },
         Ok(Watched::Stalled) => {
             on_stall(pid);
-            Ended::Stall(end(stops))
+            let diagnostic = plan.on_stall.as_ref().map_or(Ok(()), |hook| hook.run(pid, &queue, clock));
+            match diagnostic {
+                Err(Error::Interrupted(signal)) => Ended::Interrupted(signal, end(stops)),
+                result => {
+                    if let Err(error) = result {
+                        let _ = writeln!(stops, "[on_stall] {error}");
+                    }
+                    Ended::Stall(end(stops))
+                }
+            }
         }
         Ok(Watched::Interrupted(signal)) => Ended::Interrupted(signal, end(stops)),
         Err(error) => {
