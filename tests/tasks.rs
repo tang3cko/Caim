@@ -2121,6 +2121,111 @@ fn lua_run_hands_the_guard_back_before_the_next_lua_wait() {
 }
 
 #[test]
+fn nested_run_through_the_cli_defers_the_task_guard() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "build",
+        "idle = 0.5",
+        r#"exec "$CAIM" run --idle 3 --output log --outcome result --step TERM:2 -- sleep 0.85"#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("result")).unwrap(), "exit 0\n");
+}
+
+#[test]
+fn nested_run_from_lua_yields_to_the_next_task_guard() {
+    let project = Project::new();
+    project.task("check", "leaf", "idle = 3", "exec sleep 0.85");
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.5",
+        r#"
+        local reason, status = caim.run{os.getenv("CAIM"), "leaf", output = "log"}
+        assert(reason == "exit" and status == 0, reason)
+    "#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("log")).unwrap(), "[leaf] exit=0\n");
+}
+
+#[test]
+fn nested_run_from_lua_leaves_only_the_innermost_diagnostic_active() {
+    let project = Project::new();
+    project.hook("outer", "echo outer >> sampled");
+    fs::write(
+        project.dir.path("inner.lua"),
+        r#"
+        local reason, status = caim.run{
+            "sleep", "6", output = "inner.log", idle = 0.9, on_stall = "echo inner >> sampled"
+        }
+        assert(reason == "stall" and status == 143)
+    "#,
+    )
+    .unwrap();
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.4\non_stall = 'outer'",
+        r#"
+        local reason, status = caim.run{
+            os.getenv("CAIM"), "script", "inner.lua", output = "middle.log",
+            idle = 0.5, on_stall = "echo middle >> sampled"
+        }
+        assert(reason == "exit" and status == 0, reason)
+    "#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("sampled")).unwrap(), "inner\n");
+}
+
+#[test]
+fn interrupting_a_nested_run_during_diagnosis_reaps_every_level() {
+    let project = Project::new();
+    let scratch = TempDir::new();
+    let ready = project.dir.path("diagnosing");
+    fs::write(&ready, "").unwrap();
+    project.hook("outer", "touch outer");
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.5\non_stall = 'outer'",
+        r#"
+        caim.defer(function()
+            local file = assert(io.open("cleaned", "w"))
+            file:write("done")
+            file:close()
+        end)
+        caim.run{
+            "sleep", "10", output = "log", idle = 0.8,
+            on_stall = [[echo "$PPID $CAIM_PID $$" > diagnosing; exec sleep 10]]
+        }
+        error("unreachable")
+    "#,
+    );
+    let child = spawn(project.x(&["build"]).env("TMPDIR", &scratch.0));
+    let (ready_status, _) = run(caim().args(["written", &project.dir.text("diagnosing"), "5"]));
+    if ready_status == 0 {
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    }
+    let (status, output) = finish(child);
+    assert_eq!(ready_status, 0, "{output}");
+    assert_eq!(status, 130, "{output}");
+    assert!(!output.contains("unreachable") && !project.dir.path("outer").exists(), "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("cleaned")).unwrap(), "done");
+    let pids = fs::read_to_string(ready).unwrap();
+    assert_eq!(pids.split_whitespace().count(), 3);
+    for pid in pids.split_whitespace() {
+        assert!(!alive(pid.parse().unwrap()), "remaining pid {pid}: {output}");
+    }
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+#[test]
 fn a_script_task_that_stops_making_progress_is_stopped() {
     let project = Project::new();
     lua_task(

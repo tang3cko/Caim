@@ -354,6 +354,24 @@ fn lua_run_fails_before_launch_if_the_parent_cannot_be_notified() {
 }
 
 #[test]
+fn nested_run_from_a_standalone_script_yields_to_the_inner_guard() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.path("inner.lua"),
+        r#"
+        local reason, status = caim.run{ "sleep", "0.85", idle = 3, output = "child.log" }
+        assert(reason == "exit" and status == 0)
+    "#,
+    )
+    .unwrap();
+    let source = r#"
+        print(caim.run{ os.getenv("CAIM"), "script", "inner.lua", output = "log", idle = 0.5 })
+    "#;
+    let (status, output) = run(script(&dir, source).env("CAIM", env!("CARGO_BIN_EXE_caim")).current_dir(&dir.0));
+    assert_eq!((status, output.as_str()), (0, "exit\t0\n"));
+}
+
+#[test]
 fn run_starts_its_output_empty() {
     let dir = TempDir::new();
     fs::write(dir.path("run.log"), "FAIL from the run before\n").unwrap();

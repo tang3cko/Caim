@@ -3,6 +3,7 @@ use crate::error::{BUSY, CANNOT_EXECUTE, CONFIG, Error, FAILED, NOT_FOUND, OK, R
 use crate::held::Held;
 use crate::native::{self, Ended, Report, RunPlan, StopStep, WatchPlan};
 use crate::output::{Output, WorkerOutput};
+use crate::run_directory::RunDirectory;
 use regex::Regex;
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -1028,41 +1029,13 @@ impl Out {
     }
 }
 
-struct Channel {
-    directory: PathBuf,
-}
-
-impl Channel {
-    fn new() -> Result<Self> {
-        let template = CString::new(std::env::temp_dir().join("caim.XXXXXX").to_string_lossy().into_owned())
-            .map_err(|_| setup("the temporary directory's path holds a NUL byte"))?;
-        let mut bytes = template.into_bytes_with_nul();
-        if unsafe { libc::mkdtemp(bytes.as_mut_ptr() as *mut libc::c_char) }.is_null() {
-            return Err(Error::os("create the run's temporary directory"));
-        }
-        bytes.pop();
-        let directory = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
-        let channel = Channel { directory };
-        for file in ["watch", "launches", "started"] {
-            fs::write(channel.path(file), "").map_err(|error| Error::io(format!("write {file}"), error))?;
-        }
-        fs::create_dir(channel.path("watchers")).map_err(|error| Error::io("create watchers", error))?;
-        Ok(channel)
+fn task_channel() -> Result<RunDirectory> {
+    let channel = RunDirectory::new()?;
+    for file in ["watch", "launches", "started"] {
+        fs::write(channel.text(file), "").map_err(|error| Error::io(format!("write {file}"), error))?;
     }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.directory.join(name)
-    }
-
-    fn text(&self, name: &str) -> String {
-        self.path(name).to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for Channel {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
-    }
+    fs::create_dir(channel.text("watchers")).map_err(|error| Error::io("create watchers", error))?;
+    Ok(channel)
 }
 
 const DONE: &str = "CAIM_DONE";
@@ -1301,7 +1274,7 @@ impl<'a> Runner<'a> {
         values: &BTreeMap<String, String>,
         hook: &str,
         idle: f64,
-        after: Option<(&Channel, i32)>,
+        after: Option<(&RunDirectory, i32)>,
     ) -> (i32, Reason) {
         let mut environment = self.environment(task, values);
         if let Some((channel, status)) = after {
@@ -1439,7 +1412,7 @@ impl<'a> Runner<'a> {
             self.out.borrow().message(&format!("{name} did not start; {missing}"));
             return (status, Reason::NotStarted);
         }
-        let channel = match Channel::new() {
+        let channel = match task_channel() {
             Ok(channel) => channel,
             Err(error) => {
                 self.out.borrow().message(&format!("{name} did not start; {error}"));

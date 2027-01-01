@@ -503,6 +503,96 @@ fn run_reaps_the_child_and_unregisters_on_interrupt_or_watch_failure() {
 }
 
 #[test]
+fn nested_run_respects_explicit_registration_and_defer_directories() {
+    let dir = TempDir::new();
+    fs::create_dir(dir.path("children")).unwrap();
+    fs::write(dir.path("children/keep"), "existing").unwrap();
+    fs::write(dir.path("started"), "").unwrap();
+    fs::write(dir.path("gate"), "").unwrap();
+    let child = spawn(
+        caim()
+            .current_dir(&dir.0)
+            .env("CAIM", env!("CARGO_BIN_EXE_caim"))
+            .env("CAIM_WATCHERS", dir.path("inherited"))
+            .args([
+                "run",
+                "--idle",
+                "3",
+                "--output",
+                "out",
+                "--outcome",
+                "result",
+                "--register",
+                "parent",
+                "--defer",
+                &dir.text("children"),
+                "--step",
+                "TERM:2",
+                "--",
+                "sh",
+                "-c",
+                r#"echo "$CAIM_WATCHERS" > started; exec "$CAIM" written gate 5"#,
+            ]),
+    );
+    let (ready, _) = run(caim().args(["written", &dir.text("started"), "5"]));
+    let registration = dir.path(&format!("parent/{}", child.id()));
+    let registered = registration.exists();
+    append(&dir.path("gate"), b"go");
+    let (status, output) = finish(child);
+    assert_eq!((ready, status), (0, 0), "{output}");
+    assert!(registered && !registration.exists());
+    assert!(!dir.path("inherited").exists());
+    assert_eq!(fs::read_to_string(dir.path("started")).unwrap().trim(), dir.text("children"));
+    assert_eq!(fs::read_to_string(dir.path("children/keep")).unwrap(), "existing");
+}
+
+#[test]
+fn nested_runs_in_one_parent_do_not_mask_each_others_stalls() {
+    let dir = TempDir::new();
+    fs::write(dir.path("started"), "").unwrap();
+    fs::write(dir.path("gate"), "").unwrap();
+    let launch = |name: &str, idle: &str, body: &str| {
+        spawn(
+            caim()
+                .current_dir(&dir.0)
+                .env("CAIM", env!("CARGO_BIN_EXE_caim"))
+                .env("CAIM_WATCHERS", dir.path("parent"))
+                .args([
+                    "run",
+                    "--idle",
+                    idle,
+                    "--output",
+                    &format!("{name}.log"),
+                    "--outcome",
+                    name,
+                    "--step",
+                    "TERM:2",
+                    "--",
+                    "sh",
+                    "-c",
+                    body,
+                ]),
+        )
+    };
+    let first = launch("first", "10", r#"echo "$CAIM_WATCHERS" > started; exec "$CAIM" written gate 8"#);
+    let (ready, _) = run(caim().args(["written", &dir.text("started"), "5"]));
+    let second = launch("second", "0.45", r#"echo "$CAIM_WATCHERS" > sibling; exec sleep 4"#);
+    let (status, output) = finish(second);
+    let left = dir.path(&format!("parent/{}", first.id())).exists();
+    append(&dir.path("gate"), b"go");
+    let (other, log) = finish(first);
+    assert_eq!((ready, status, other), (0, 124, 0), "{output}{log}");
+    assert!(left);
+    assert_eq!(fs::read_dir(dir.path("parent")).unwrap().count(), 0);
+    let path = |name| fs::read_to_string(dir.path(name)).unwrap().trim().to_string();
+    let (one, two) = (path("started"), path("sibling"));
+    assert_ne!(one, two);
+    assert!(!std::path::Path::new(&one).exists() && !std::path::Path::new(&two).exists());
+    assert_eq!(path("first"), "exit 0");
+    assert_eq!(path("second"), "stall status=143");
+}
+
+#[test]
 fn run_stops_a_silent_command() {
     let dir = TempDir::new();
     let args = [
