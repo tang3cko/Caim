@@ -412,6 +412,13 @@ fn env_takes_the_argument_then_the_variable_then_the_default() {
 }
 
 #[test]
+fn abs_resolves_absolute_paths_without_touching_the_filesystem() {
+    let dir = TempDir::new();
+    let source = r#"print(caim.abs('/a/./b/../c//'), caim.abs('/../../x'), caim.abs('/a/..'))"#;
+    assert_eq!(run(&mut isolated(&dir, source)), (0, "/a/c\t/x\t/\n".into()));
+}
+
+#[test]
 fn root_is_the_project_and_abs_resolves_against_the_current_directory() {
     let project = TempDir::new();
     fs::write(project.path("caim.toml"), "name = \"case\"\n").unwrap();

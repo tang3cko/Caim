@@ -179,13 +179,21 @@ pub(crate) fn stop_step(text: &str) -> Result<StopStep> {
 }
 
 pub fn absolute(path: &str) -> Result<String> {
-    if path.is_empty() {
-        return Err(Error::Usage("empty path".into()));
-    }
     if path.starts_with('/') {
         return Ok(path.to_string());
     }
-    let current = std::env::current_dir().map_err(|error| Error::io("current directory", error))?;
+    resolved(path)
+}
+
+pub(crate) fn resolved(path: &str) -> Result<String> {
+    if path.is_empty() {
+        return Err(Error::Usage("empty path".into()));
+    }
+    let current = if path.starts_with('/') {
+        std::path::PathBuf::new()
+    } else {
+        std::env::current_dir().map_err(|error| Error::io("current directory", error))?
+    };
     let mut parts: Vec<String> = Vec::new();
     for part in current.to_string_lossy().split('/').chain(path.split('/')) {
         match part {

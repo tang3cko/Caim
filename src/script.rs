@@ -519,7 +519,7 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
     caim.set(
         "abs",
         lua.create_function(|_, path: String| {
-            absolute(&path).map_err(|error| mlua::Error::runtime(format!("abs: {error}")))
+            crate::waits::resolved(&path).map_err(|error| mlua::Error::runtime(format!("abs: {error}")))
         })?,
     )?;
 
