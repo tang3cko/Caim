@@ -83,11 +83,16 @@ pub(crate) struct LineWatch {
 
 impl LineWatch {
     pub(crate) fn new(path: &str, pattern: &str, gate: Option<&str>) -> Result<Self> {
+        let file = File::open(path).map_err(|error| Error::io(format!("open {path}"), error))?;
+        Self::from_file(path, file, pattern, gate)
+    }
+
+    pub(crate) fn from_file(path: &str, file: File, pattern: &str, gate: Option<&str>) -> Result<Self> {
         let compile =
             |text: &str| Regex::new(text).map_err(|error| Error::Usage(format!("invalid regular expression: {error}")));
         Ok(LineWatch {
             path: path.to_string(),
-            file: File::open(path).map_err(|error| Error::io(format!("open {path}"), error))?,
+            file,
             pattern: compile(pattern)?,
             gate: gate.map(compile).transpose()?,
             gated: gate.is_none(),
