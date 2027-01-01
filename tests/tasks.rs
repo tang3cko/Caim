@@ -564,6 +564,85 @@ fn interrupting_parallel_requirements_stops_every_worker_and_command() {
 }
 
 #[test]
+fn a_full_stdout_pipe_does_not_prevent_interruption_or_stall_detection() {
+    for interrupt in [true, false] {
+        let project = Project::new();
+        let idle = if interrupt { 60 } else { 1 };
+        project.task(
+            "check",
+            "chatty",
+            &format!("idle = {idle}"),
+            "echo $$ > pid; head -c 2097152 /dev/zero; echo ready > ready; exec tail -f /dev/null",
+        );
+        let ready = project.dir.path("ready");
+        fs::write(&ready, "").unwrap();
+        let mut child = spawn(&mut project.x(&["chatty"]));
+        let ready_status = run(caim().args(["written", &ready.to_string_lossy(), "5"])).0;
+        if interrupt {
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        }
+        let exit = run(caim().args(["exit", &child.id().to_string(), "5"])).0;
+        drop(child.stdout.take());
+        let (code, output) = finish(child);
+        assert_eq!(ready_status, 0, "output blocked the command: {output}");
+        assert_eq!(exit, 0, "caim waited for its stdout reader: {output}");
+        assert_eq!(code, if interrupt { 143 } else { 124 }, "{output}");
+        assert!(output.contains("[stop] TERM"), "{output}");
+        let pid = fs::read_to_string(project.dir.path("pid")).unwrap().trim().parse().unwrap();
+        assert!(!alive(pid));
+    }
+}
+
+#[test]
+fn a_full_pipe_shared_by_output_and_diagnostics_does_not_block_shutdown() {
+    let project = Project::new();
+    project.task("check", "chatty", SIMPLE, "head -c 2097152 /dev/zero; echo ready > ready; exec tail -f /dev/null");
+    let ready = project.dir.path("ready");
+    fs::write(&ready, "").unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    let mut child = project.x(&["chatty"]).stdout(write.try_clone().unwrap()).stderr(write).spawn().unwrap();
+    let ready_status = run(caim().args(["written", &ready.to_string_lossy(), "5"])).0;
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let exit = run(caim().args(["exit", &child.id().to_string(), "5"])).0;
+    drop(read);
+    let code = status_of(child.wait().unwrap());
+    assert_eq!(ready_status, 0);
+    assert_eq!(exit, 0);
+    assert_eq!(code, 143);
+}
+
+#[test]
+fn a_continuous_stream_of_one_line_shape_still_stalls() {
+    let project = Project::new();
+    project.task("check", "repeat", "idle = 0.25", "exec yes same");
+    let child = project.x(&["repeat"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "10"]));
+    if exited != 0 {
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    }
+    let (code, output) = finish(child);
+    assert_eq!(exited, 0, "{output}");
+    assert_eq!(code, 124, "{output}");
+    assert!(output.contains("made no progress"), "{output}");
+}
+
+#[test]
+fn a_reader_that_resumes_receives_the_entire_backlog_in_order() {
+    let project = Project::new();
+    project.task("check", "buffer", SIMPLE, "echo first; head -c 3145728 /dev/zero; echo last; echo ready > ready");
+    let ready = project.dir.path("ready");
+    fs::write(&ready, "").unwrap();
+    let child = spawn(&mut project.x(&["buffer"]));
+    let (ready_status, message) = run(caim().args(["written", &ready.to_string_lossy(), "10"]));
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(ready_status, 0, "{message}");
+    assert!(output.status.success());
+    let body = output.stdout.strip_prefix(b"first\n").unwrap().strip_suffix(b"last\n[buffer] exit=0\n").unwrap();
+    assert_eq!(body.len(), 3145728);
+    assert!(body.iter().all(|&byte| byte == 0));
+}
+
+#[test]
 fn a_signal_ignored_at_start_stays_ignored_between_runs() {
     let project = Project::new();
     let ready = project.dir.path("ready");
@@ -629,6 +708,34 @@ fn a_leftover_holding_the_output_does_not_hold_the_run() {
     unsafe { libc::kill(left, libc::SIGKILL) };
     assert_eq!(status, 0, "{stdout}{stderr}");
     assert_eq!(last_line(&stdout), "[forks] exit=0", "{stdout}");
+}
+
+#[test]
+fn only_output_already_buffered_when_the_command_exits_is_forwarded() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "forks",
+        SIMPLE,
+        r#"(
+            "$CAIM" written go 30 >/dev/null || exit 1
+            if echo late | cat 2>/dev/null; then echo open > result; else echo closed > result; fi
+        ) &
+        echo early"#,
+    );
+    let go = project.dir.path("go");
+    let result = project.dir.path("result");
+    fs::write(&go, "").unwrap();
+    fs::write(&result, "").unwrap();
+    let child = spawn(&mut project.x(&["forks"]));
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "10"]));
+    append(&go, b"go");
+    let (code, output) = finish(child);
+    assert_eq!(exited, 0, "{output}");
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(output, "early\n[forks] exit=0\n");
+    written(&result);
+    assert_eq!(fs::read_to_string(result).unwrap(), "closed\n");
 }
 
 #[test]

@@ -279,8 +279,10 @@ fn watch_inner(
             pending.dirty.extend(0..sources.len());
             pending.stream |= stream.is_some();
         }
+        let mut read_stream = false;
         loop {
-            if pending.stream {
+            if pending.stream && !read_stream {
+                read_stream = true;
                 let (step, more) = match stream.as_deref_mut() {
                     Some(stream) => stream.read(READ_BUDGET)?,
                     None => (false, false),
@@ -306,7 +308,11 @@ fn watch_inner(
 
     loop {
         let now = clock_source.now();
-        let timeout = clock.as_ref().map(|clock| clock.remaining(now));
+        let timeout = if pending.stream || (job.is_some() && (pending.suspend || pending.child)) {
+            Some(0.0)
+        } else {
+            clock.as_ref().map(|clock| clock.remaining(now))
+        };
         let mut events = clock_source.wait(queue, timeout)?;
         let mut resumed = false;
         loop {
