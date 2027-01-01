@@ -13,6 +13,7 @@ fn exec(args: &[String]) -> i32 {
     if args.len() != 1 {
         return super::usage_error(&COMMAND);
     }
-    println!("caim {}", env!("CARGO_PKG_VERSION"));
+    let version = option_env!("CAIM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    println!("caim {version}");
     OK
 }

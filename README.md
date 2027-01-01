@@ -362,7 +362,9 @@ cargo fetch --locked          # the crates, once: ./caim builds offline
 ./caim test --filter NAME     # one test
 ```
 
-`./caim --build` only brings the binary up to date, and `./caim --check` exits 1 when it is stale. A release is made by pushing a tag `vX.Y.Z` on main that matches `version` in `Cargo.toml`.
+`./caim --build` only brings the binary up to date, and `./caim --check` exits 1 when it is stale. Local builds report `caim 0.0.0` by default.
+
+To release, push a tag such as `v3.0.0` on a commit on main. The workflow sets `CAIM_VERSION` to the tag without the leading `v` at compile time and checks each binary’s `--version` before packaging it. A tag such as `v3.0.0-rc.1` creates a prerelease. Leave the package version in `Cargo.toml` and `Cargo.lock` at `0.0.0`.
 
 ## License
 
