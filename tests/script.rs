@@ -396,6 +396,7 @@ fn the_types_describe_the_caim_table_as_it_is() {
     let (status, types) = run(caim().args(["script", "--types"]));
     assert_eq!(status, 0);
     assert!(types.starts_with("---@meta"), "{types}");
+    assert!(types.contains("---@field on_stall? string|string[]\n"), "{types}");
     fs::write(dir.path("caim.d.lua"), &types).unwrap();
     assert_eq!(run(caim().args(["script", "--check", &dir.text("caim.d.lua")])), (0, String::new()));
     let source = "local names = {}\nfor name in pairs(caim) do names[#names + 1] = name end\ntable.sort(names)\nprint(table.concat(names, ' '))";
@@ -601,6 +602,19 @@ fn run_accepts_shell_and_argv_on_stall_diagnostics() {
     let samples = fs::read_to_string(dir.path("samples")).unwrap();
     assert_eq!(samples, pids.replace('\n', ":unset\n"));
     assert_eq!(fs::read(dir.path("out")).unwrap(), b"");
+}
+
+#[test]
+fn on_stall_argv_preserves_literal_arguments_including_an_empty_string() {
+    let dir = TempDir::new();
+    let source = r#"
+        local hook = {"printf", "<%s>\n", "a b", "", "$CAIM_PID", "行\n区切り", "*"}
+        print(caim.run{ "sleep", "30", output = "out", idle = 0.25, on_stall = hook })
+    "#;
+    let (status, output) = run(script(&dir, source).current_dir(&dir.0));
+    assert_eq!(status, 0, "{output}");
+    assert!(output.contains("<a b>\n<>\n<$CAIM_PID>\n<行\n区切り>\n<*>\n"), "{output}");
+    assert!(output.ends_with("stall\t143\n"), "{output}");
 }
 
 #[test]

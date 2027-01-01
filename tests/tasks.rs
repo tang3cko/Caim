@@ -1767,6 +1767,9 @@ help = "the tag"
     let (status, plan) = project.run(&["--dry-run", "build", "--tag=example"]);
     assert_eq!(status, 0, "{plan}");
     assert!(plan.contains("on_stall hook: diagnose"), "{plan}");
+    let (status, help) = project.run(&["build", "--help"]);
+    assert_eq!(status, 0, "{help}");
+    assert!(help.contains("runs the diagnose hook on a stall"), "{help}");
     project.untouched(&[]);
     let (status, stdout, stderr) = split(project.x(&["build", "--tag=example"]).env_remove("COMMAND_ONLY"));
     assert_eq!(status, 124, "{stdout}{stderr}");

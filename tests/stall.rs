@@ -54,6 +54,25 @@ fn a_stall_hook_runs_once_with_the_live_sleep_pid_before_term() {
 }
 
 #[test]
+fn the_hook_can_wait_for_a_usr1_diagnostic_before_term() {
+    let dir = TempDir::new();
+    fs::write(dir.path("received"), "").unwrap();
+    let target = r#"
+        trap 'echo USR1 >> events; echo ready > received' USR1
+        trap 'echo TERM >> events; exit 0' TERM
+        sleep 30 &
+        worker=$!
+        while kill -0 "$worker" 2>/dev/null; do wait "$worker"; done
+    "#;
+    let hook = r#"kill -USR1 "$CAIM_PID" && "$CAIM" written received 5 && echo sampled >> events"#;
+    let (status, output) =
+        run(supervisor(&dir, hook).env("CAIM", env!("CARGO_BIN_EXE_caim")).args(["--", "sh", "-c", target]));
+    assert_eq!(status, 124, "{output}");
+    assert_eq!(contents(&dir, "events"), "USR1\nsampled\nTERM\n", "{output}");
+    assert_eq!(contents(&dir, "result"), "stall status=0\n");
+}
+
+#[test]
 fn the_target_exiting_during_diagnostics_does_not_cut_them_short() {
     let dir = TempDir::new();
     let hook = r#"kill -TERM "$CAIM_PID" && "$CAIM" exit "$CAIM_PID" 5 && echo finished > sampled"#;
