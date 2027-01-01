@@ -69,6 +69,45 @@ fn a_line_that_never_comes_ends_with_its_process() {
 }
 
 #[test]
+fn line_distinguishes_an_omitted_pid_from_an_invalid_one() {
+    let dir = TempDir::new();
+    fs::write(dir.path("run.log"), "READY\n").unwrap();
+    let source = r#"
+        local log = caim.args.dir .. "/run.log"
+        print(caim.line(log, "^READY$"), caim.line(log, "^READY$", nil))
+    "#;
+    assert_eq!(run(&mut script(&dir, source)), (0, "true\ttrue\n".into()));
+    for value in ["'bad'", "1.5", "2147483648", "false", "0", "-1"] {
+        let source = format!("print(caim.line(caim.args.dir .. '/run.log', '^READY$', {value}))");
+        let (status, output) = run(&mut script(&dir, &source));
+        assert_eq!(status, 64, "{value}: {output}");
+        assert!(output.contains("pid"), "{value}: {output}");
+    }
+}
+
+#[test]
+fn exit_and_first_require_positive_integer_pids() {
+    let dir = TempDir::new();
+    for source in ["caim.exit(0)", "caim.exit(-1)", "caim.first{ 0 }", "caim.first{ 'bad' }", "caim.first{}"] {
+        let (status, output) = run(&mut script(&dir, source));
+        assert_eq!(status, 64, "{source}: {output}");
+        assert!(output.contains("pid"), "{source}: {output}");
+    }
+}
+
+#[test]
+fn stop_checks_the_pid_before_the_signal_steps() {
+    let dir = TempDir::new();
+    let source = r#"
+        for _, pid in ipairs({ 0, -1, 1.5, "1", 2147483648 }) do
+            local ok, why = pcall(caim.stop, pid, {})
+            assert(not ok and tostring(why):find("pid"), tostring(why))
+        end
+    "#;
+    assert_eq!(run(&mut script(&dir, source)), (0, String::new()));
+}
+
+#[test]
 fn waits_run_at_once_and_the_first_event_wins() {
     let dir = TempDir::new();
     fifo(&dir, "alpha.fifo");

@@ -417,7 +417,8 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
 
     caim.set(
         "stop",
-        lua.create_function(|_, (pid, given): (i32, Option<Vec<String>>)| {
+        lua.create_function(|_, (pid, given): (Value, Option<Vec<String>>)| {
+            let pid = process_id("stop", Some(pid)).map_err(|error| mlua::Error::runtime(error.to_string()))?;
             let left = native::stop(0, &[pid], &steps(given)?, &mut std::io::stderr())
                 .map_err(|error| mlua::Error::runtime(error.to_string()))?;
             Ok(left == 0)
@@ -691,6 +692,12 @@ fn integer(value: Option<Value>) -> Option<i32> {
     }
 }
 
+fn process_id(operation: &str, value: Option<Value>) -> Result<i32> {
+    integer(value)
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| Error::Usage(format!("{operation} needs a positive integer pid")))
+}
+
 fn text(value: Option<Value>) -> Option<String> {
     match value {
         Some(Value::String(text)) => text.to_str().ok().map(|text| text.to_string()),
@@ -765,7 +772,7 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
             };
             match kind.as_str() {
                 "exit" => {
-                    let pid = integer(values.next()).ok_or_else(|| Error::Usage("exit needs a pid".into()))?;
+                    let pid = process_id("exit", values.next())?;
                     let gone = shared.borrow().processes.exited.contains(&pid) || !queue.process(pid)?;
                     if gone {
                         let mut shared = shared.borrow_mut();
@@ -780,8 +787,10 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
                     let Some(Value::Table(list)) = values.next() else {
                         return Err(Error::Usage("first needs a list of pids".into()));
                     };
-                    let pids: Vec<i32> =
-                        list.sequence_values::<i32>().collect::<mlua::Result<_>>().map_err(lua_error)?;
+                    let pids = list
+                        .sequence_values::<Value>()
+                        .map(|value| process_id("first", Some(value.map_err(lua_error)?)))
+                        .collect::<Result<Vec<_>>>()?;
                     if pids.is_empty() {
                         return Err(Error::Usage("first needs a list of pids".into()));
                     }
@@ -795,7 +804,10 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
                 "line" => {
                     let path = text(values.next()).ok_or_else(|| Error::Usage("line needs a path".into()))?;
                     let pattern = text(values.next()).ok_or_else(|| Error::Usage("line needs a pattern".into()))?;
-                    let pid = integer(values.next());
+                    let pid = match values.next() {
+                        None | Some(Value::Nil) => None,
+                        value => Some(process_id("line", value)?),
+                    };
                     if let Some(pid) = pid
                         && !shared.borrow().processes.exited.contains(&pid)
                         && !queue.process(pid)?
