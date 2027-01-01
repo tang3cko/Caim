@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -999,10 +1000,6 @@ impl Out {
         eprintln!("{task} waits: {} is held by {}", group.group, concurrency::describe(holders));
     }
 
-    fn hook(&mut self, line: &str) {
-        self.task_output(format!("{line}\n").as_bytes());
-    }
-
     fn ended(&self, task: &str, status: i32, reason: &Reason) {
         self.write(format!("[{task}] exit={status}{}\n", reason.note()).as_bytes());
     }
@@ -1046,6 +1043,32 @@ impl Drop for Channel {
 }
 
 const DONE: &str = "CAIM_DONE";
+
+fn start_worker(executable: &Path, root: &Path, done: &str, args: &[String]) -> io::Result<std::process::Child> {
+    let mut worker = Command::new(executable);
+    worker
+        .args(args)
+        .env("CAIM_ROOT", root)
+        .env(DONE, done)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        worker.pre_exec(|| {
+            let mut mask = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            for signal in native::TERMINATION {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::sigaddset(&mut mask, signal);
+            }
+            if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    worker.spawn()
+}
 
 fn prefixed(
     pipe: impl io::Read + Send + 'static,
@@ -1116,7 +1139,7 @@ impl<'a> Runner<'a> {
         &mut self,
         task: &Task,
         values: &BTreeMap<String, String>,
-    ) -> std::result::Result<(), (String, i32)> {
+    ) -> std::result::Result<(), (Reason, i32)> {
         let tasks = self.tasks;
         let mut pending: Vec<(&Task, BTreeMap<String, String>, String)> = Vec::new();
         for requirement in &task.declaration.requires {
@@ -1137,37 +1160,54 @@ impl<'a> Runner<'a> {
                 }
                 let status = self.run(required_task, &required, true);
                 if status != OK {
-                    return Err((other.name.clone(), status));
+                    return Err((Reason::Required(other.name.clone()), status));
                 }
             }
         }
         pending.retain(|(_, _, key)| !self.done.contains(key));
-        let executable = std::env::current_exe().map_err(|_| (task.name.clone(), FAILED))?;
-        let done: Vec<String> = self.done.iter().cloned().collect();
-        let mut running = Vec::new();
-        for (other, other_values, key) in &pending {
-            let child = Command::new(&executable)
-                .args(command_line(other, other_values))
-                .env("CAIM_ROOT", &self.root)
-                .env(DONE, done.join("\n"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
-            let mut child = match child {
-                Ok(child) => child,
-                Err(error) => {
-                    self.out.borrow().message(&format!("{} did not start; {error}", other.name));
-                    return Err((other.name.clone(), FAILED));
-                }
-            };
-            let prefix = format!("[{}] ", other.name);
-            let held = other.declaration.quiet.then(std::sync::Arc::default);
-            let stdout = child.stdout.take().map(|pipe| prefixed(pipe, prefix.clone(), false, held.clone()));
-            let stderr = child.stderr.take().map(|pipe| prefixed(pipe, prefix, true, None));
-            running.push((other.name.clone(), key.clone(), child, stdout, stderr, held));
+        if pending.is_empty() {
+            return Ok(());
         }
-        let mut failed = None;
+        let executable = std::env::current_exe().map_err(|_| (Reason::NotStarted, FAILED))?;
+        let done = self.done.iter().cloned().collect::<Vec<_>>().join("\n");
+        let queue = native::Queue::new().map_err(|_| (Reason::Unavailable, FAILED))?;
+        let mut running = Vec::new();
+        let mut waiting = BTreeSet::new();
+        let result = (|| -> Result<()> {
+            queue.termination()?;
+            for (other, other_values, key) in &pending {
+                let args = command_line(other, other_values);
+                let mut child = start_worker(&executable, &self.root, &done, &args)
+                    .map_err(|error| Error::io(format!("start {}", other.name), error))?;
+                let pid = child.id() as i32;
+                let prefix = format!("[{}] ", other.name);
+                let held = other.declaration.quiet.then(std::sync::Arc::default);
+                let stdout = child.stdout.take().map(|pipe| prefixed(pipe, prefix.clone(), false, held.clone()));
+                let stderr = child.stderr.take().map(|pipe| prefixed(pipe, prefix, true, None));
+                running.push((other.name.clone(), key.clone(), child, stdout, stderr, held));
+                waiting.insert(pid);
+                if !queue.process(pid)? {
+                    waiting.remove(&pid);
+                }
+            }
+            while !waiting.is_empty() {
+                for pid in queue.wait(None)?.iter().filter_map(native::exited_pid) {
+                    waiting.remove(&pid);
+                }
+            }
+            Ok(())
+        })();
+        let mut failed = result.err().map(|error| {
+            let (signal, reason, status) = match error {
+                Error::Interrupted(signal) => (signal, Reason::Interrupted, 128 + signal),
+                _ => (libc::SIGTERM, Reason::Unavailable, FAILED),
+            };
+            for pid in waiting {
+                unsafe { libc::kill(pid, signal) };
+            }
+            self.out.borrow().message(&format!("{}: {error}", task.name));
+            (reason, status)
+        });
         for (name, key, mut child, stdout, stderr, held) in running {
             let status = child.wait().map_or(FAILED, |status| {
                 status
@@ -1189,9 +1229,10 @@ impl<'a> Runner<'a> {
             }
             self.done.insert(key);
             if status != OK && failed.is_none() {
-                failed = Some((name, status));
+                failed = Some((Reason::Required(name), status));
             }
         }
+        native::restore_signals();
         failed.map_or(Ok(()), Err)
     }
 
@@ -1201,55 +1242,56 @@ impl<'a> Runner<'a> {
         requirement: &Requirement,
         other: &Task,
         values: &BTreeMap<String, String>,
-    ) -> std::result::Result<BTreeMap<String, String>, (String, i32)> {
+    ) -> std::result::Result<BTreeMap<String, String>, (Reason, i32)> {
         required_values(requirement, other, values).map_err(|message| {
             self.out.borrow().message(&format!("{}: {message}", task.name));
-            (other.name.clone(), USAGE)
+            (Reason::Required(other.name.clone()), USAGE)
         })
-    }
-
-    fn set_held(&self) {
-        unsafe { std::env::set_var(concurrency::HELD, self.held.join("\n")) };
     }
 
     fn directory(&self, task: &Task) -> PathBuf {
         task.declaration.dir.as_ref().map_or_else(|| self.root.clone(), |dir| self.root.join(dir))
     }
 
-    fn hook(&self, name: &str) -> Command {
-        let command = &self.hooks[name];
-        let mut hook = Command::new(&command[0]);
-        hook.args(&command[1..]);
-        hook
+    fn call_hook(
+        &self,
+        task: &Task,
+        values: &BTreeMap<String, String>,
+        hook: &str,
+        idle: f64,
+        after: Option<(&Channel, i32)>,
+    ) -> (i32, Reason) {
+        let mut environment = self.environment(task, values);
+        if let Some((channel, status)) = after {
+            environment.push(("CAIM_STATUS".into(), status.to_string()));
+            environment.push(("CAIM_STARTED".into(), channel.text("started")));
+        }
+        let plan = RunPlan {
+            command: self.hooks[hook].clone(),
+            environment,
+            directory: Some(self.root.to_string_lossy().into_owned()),
+            idle: task.declaration.guard.then_some(idle),
+            steps: stop_steps(task),
+            capture: true,
+            inherit_stderr: true,
+            ..RunPlan::default()
+        };
+        self.supervise(&format!("the {hook} hook"), &plan, None)
     }
 
-    fn call_hook(&self, hook: &str, command: &mut Command) -> i32 {
-        let output = command.current_dir(&self.root).stdin(Stdio::null()).stderr(Stdio::inherit()).output();
-        let mut out = self.out.borrow_mut();
-        match output {
-            Ok(output) => {
-                for line in String::from_utf8_lossy(&output.stdout).lines() {
-                    out.hook(line);
-                }
-                output.status.code().unwrap_or_else(|| {
-                    let signal = std::os::unix::process::ExitStatusExt::signal(&output.status).unwrap_or(0);
-                    out.message(&format!("the {hook} hook was killed by signal {signal}"));
-                    128 + signal
-                })
-            }
-            Err(error) => {
-                out.message(&format!("the {hook} hook could not run: {error}"));
-                error.raw_os_error().map_or(FAILED, not_started)
-            }
-        }
+    fn environment(&self, task: &Task, values: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        let mut environment = arguments(values);
+        environment.push(("CAIM_TASK".into(), task.name.clone()));
+        environment.push((concurrency::HELD.into(), self.held.join("\n")));
+        environment
     }
 
     fn run(&mut self, task: &Task, values: &BTreeMap<String, String>, as_requirement: bool) -> i32 {
         let name = &task.name;
         if task.declaration.parallel
-            && let Err((required, status)) = self.run_parallel(task, values)
+            && let Err((reason, status)) = self.run_parallel(task, values)
         {
-            self.out.borrow().ended(name, status, &Reason::Required(required));
+            self.out.borrow().ended(name, status, &reason);
             return status;
         }
         let tasks = self.tasks;
@@ -1302,11 +1344,9 @@ impl<'a> Runner<'a> {
         };
         let before = self.held.len();
         self.held.extend(held.iter().map(|group| group.key.clone()));
-        self.set_held();
         let status = self.run_holding(task, values, as_requirement && task.declaration.quiet);
         drop(held);
         self.held.truncate(before);
-        self.set_held();
         status
     }
 
@@ -1323,10 +1363,24 @@ impl<'a> Runner<'a> {
 
     fn run_hooked(&mut self, task: &Task, values: &BTreeMap<String, String>) -> (i32, Reason) {
         let name = &task.name;
+        let idle = match (task.declaration.idle, std::env::var("CAIM_STALL_SECONDS")) {
+            (Some(idle), _) => idle,
+            (None, Ok(text)) => match text.parse::<f64>() {
+                Ok(seconds) if seconds.is_finite() && seconds > 0.0 => seconds,
+                _ => {
+                    self.out.borrow().message(&format!(
+                        "{name} did not start; CAIM_STALL_SECONDS={text:?} is not a positive number"
+                    ));
+                    return (CONFIG, Reason::NotStarted);
+                }
+            },
+            (None, Err(_)) => crate::progress::STALL_SECONDS,
+        };
         if let Some(lock) = &task.declaration.lock {
-            let status = self.call_hook(lock, self.hook(lock).env("CAIM_TASK", name).envs(arguments(values)));
-            if status != OK {
-                return (status, Reason::Lock(lock.clone()));
+            match self.call_hook(task, values, lock, idle, None) {
+                (OK, _) => {}
+                (code, Reason::Exited | Reason::NotStarted) => return (code, Reason::Lock(lock.clone())),
+                stopped => return stopped,
             }
         }
 
@@ -1350,36 +1404,17 @@ impl<'a> Runner<'a> {
                 return (FAILED, Reason::NotStarted);
             }
         };
-        let (status, reason) = self.supervised(task, values, &channel);
-        (self.after(task, values, &channel, status), reason)
-    }
-
-    fn supervised(&self, task: &Task, values: &BTreeMap<String, String>, channel: &Channel) -> (i32, Reason) {
-        let name = &task.name;
-        let say = |text: &str| self.out.borrow().message(text);
-        let idle = match (task.declaration.idle, std::env::var("CAIM_STALL_SECONDS")) {
-            (Some(idle), _) => idle,
-            (None, Ok(text)) => match text.parse::<f64>() {
-                Ok(seconds) if seconds.is_finite() && seconds > 0.0 => seconds,
-                _ => {
-                    say(&format!("{name} did not start; CAIM_STALL_SECONDS={text:?} is not a positive number"));
-                    return (CONFIG, Reason::NotStarted);
-                }
-            },
-            (None, Err(_)) => crate::progress::STALL_SECONDS,
-        };
         let declared = channel.text("watch");
         let registry = channel.text("launches");
         let watchers = channel.text("watchers");
         let parent_watchers = std::env::var("CAIM_WATCHERS").unwrap_or_default();
-        let mut environment: Vec<(String, String)> = vec![
+        let mut environment = self.environment(task, values);
+        environment.extend([
             ("CAIM_DECLARED".into(), declared.clone()),
             ("CAIM_LAUNCH_REGISTRY".into(), registry.clone()),
             ("CAIM_WATCHERS".into(), watchers.clone()),
             ("CAIM_STALL_SECONDS".into(), idle.to_string()),
-            ("CAIM_TASK".into(), name.clone()),
-        ];
-        environment.extend(arguments(values));
+        ]);
         environment.extend(task.declaration.env.iter().map(|(key, value)| (key.clone(), value.clone())));
         let guarded = task.declaration.guard;
         let at = |path: &String| self.root.join(path).to_string_lossy().into_owned();
@@ -1405,11 +1440,24 @@ impl<'a> Runner<'a> {
             environment,
             ..RunPlan::default()
         };
+        let (mut status, reason) = self.supervise(name, &plan, Some(&registry));
+        for hook in &task.declaration.after {
+            match self.call_hook(task, values, hook, idle, Some((&channel, status))) {
+                (OK, _) => {}
+                (code, Reason::Exited | Reason::NotStarted) => status = code,
+                stopped => return stopped,
+            }
+        }
+        (status, reason)
+    }
+
+    fn supervise(&self, name: &str, plan: &RunPlan, registry: Option<&str>) -> (i32, Reason) {
+        let say = |text: &str| self.out.borrow().message(text);
+        let idle = plan.idle.unwrap_or_default();
         let mut stall = String::new();
-        let mut broken = String::new();
         let mut stops: Vec<u8> = Vec::new();
         let ended = native::supervise(
-            &plan,
+            plan,
             Report {
                 started: &mut |_| {},
                 stalled: &mut |pid| {
@@ -1417,7 +1465,7 @@ impl<'a> Runner<'a> {
                         "{name} (pid {pid}) made no progress for {idle} s: no new kind of line in its output or declared logs and no new entry in its declared directories"
                     )
                 },
-                unavailable: &mut |error| broken = error.to_string(),
+                unavailable: &mut |_| {},
                 stops: &mut stops,
                 output: &mut |bytes| self.out.borrow_mut().output(bytes),
             },
@@ -1426,9 +1474,11 @@ impl<'a> Runner<'a> {
         native::restore_signals();
         let show_stops = |stops: &[u8]| {
             self.out.borrow().messages(stops);
-            let mut launched = Vec::new();
-            self.stop_launches(&registry, &plan.steps, &mut launched);
-            self.out.borrow().messages(&launched);
+            if let Some(registry) = registry {
+                let mut launched = Vec::new();
+                self.stop_launches(registry, &plan.steps, &mut launched);
+                self.out.borrow().messages(&launched);
+            }
         };
         match ended {
             Ok(Ended::Exit(status)) => (status, Reason::Exited),
@@ -1448,7 +1498,7 @@ impl<'a> Runner<'a> {
                 (FAILED, Reason::Unavailable)
             }
             Err(error) => {
-                say(&format!("{name} did not start: {}{error}", if broken.is_empty() { "" } else { "watch broke: " }));
+                say(&format!("{name} did not start: {error}"));
                 let status = match error {
                     Error::Start(errno, _) => not_started(errno),
                     _ => FAILED,
@@ -1482,22 +1532,5 @@ impl<'a> Runner<'a> {
         if !owned.is_empty() {
             let _ = native::stop(0, &owned, steps, report);
         }
-    }
-
-    fn after(&self, task: &Task, values: &BTreeMap<String, String>, channel: &Channel, mut status: i32) -> i32 {
-        for hook in &task.declaration.after {
-            let code = self.call_hook(
-                hook,
-                self.hook(hook)
-                    .env("CAIM_TASK", &task.name)
-                    .envs(arguments(values))
-                    .env("CAIM_STATUS", status.to_string())
-                    .env("CAIM_STARTED", channel.path("started")),
-            );
-            if code != OK {
-                status = code;
-            }
-        }
-        status
     }
 }

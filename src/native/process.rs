@@ -145,6 +145,7 @@ pub struct RunPlan {
     pub directory: Option<String>,
     pub inherit: bool,
     pub capture: bool,
+    pub inherit_stderr: bool,
     pub environment: Vec<(String, String)>,
 }
 

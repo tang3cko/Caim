@@ -435,6 +435,135 @@ fn an_interrupted_run_is_void() {
 }
 
 #[test]
+fn interrupting_a_hook_stops_its_process_group_and_skips_the_next_command() {
+    for stage in ["lock = 'hold'", "after = ['hold', 'later']"] {
+        let project = Project::new();
+        project.hook("hold", "echo $$ > ready; exec tail -f /dev/null");
+        project.hook("later", "touch later");
+        project.task("check", "job", stage, "touch ran");
+        let ready = project.dir.path("ready");
+        fs::write(&ready, "").unwrap();
+        let child = spawn(&mut project.x(&["job"]));
+        written(&ready);
+        let pid: i32 = fs::read_to_string(ready).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let status = run(caim().args(["exit", &child.id().to_string(), "10"])).0;
+        let left = alive(pid);
+        if left {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let (code, output) = finish(child);
+        assert_eq!(status, 0, "{stage}: {output}");
+        assert!(!left, "{stage}: hook survived: {output}");
+        assert_eq!(code, 143, "{stage}: {output}");
+        assert_eq!(last_line(&output), "[job] exit=143 (interrupted)");
+        assert!(output.contains("[stop] TERM"), "{output}");
+        assert_eq!(project.dir.path("ran").exists(), stage.starts_with("after"));
+        assert!(!project.dir.path("later").exists());
+    }
+}
+
+#[test]
+fn a_parallel_hook_stops_a_descendant_that_ignores_term() {
+    let project = Project::new();
+    project.hook("hold", r#"bash -c 'trap "" TERM; echo $$ > ready; exec tail -f /dev/null' & wait"#);
+    project.task("check", "kid", "lock = 'hold'\nstop = ['TERM:0', 'KILL:5']", "touch ran");
+    project.task("check", "top", "requires = ['kid']\nparallel = true", "touch ran");
+    let ready = project.dir.path("ready");
+    fs::write(&ready, "").unwrap();
+    let child = spawn(&mut project.x(&["top"]));
+    written(&ready);
+    let pid = fs::read_to_string(ready).unwrap();
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let exited = run(caim().args(["exit", pid.trim(), "10"])).0;
+    if exited != 0 {
+        unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+    }
+    let (code, output) = finish(child);
+    assert_eq!(exited, 0, "{output}");
+    assert_eq!(code, 143, "{output}");
+    assert!(output.contains("[kid] [stop] KILL"), "{output}");
+    assert!(!project.dir.path("ran").exists());
+}
+
+#[test]
+fn hooks_keep_the_project_directory_arguments_and_held_groups() {
+    let project = Project::new();
+    project.hook(
+        "probe",
+        r#"test -f caim.toml && test -n "$CAIM_HELD" && test -z "$ONLY_COMMAND" || exit 9
+        echo "$CAIM_TASK $CAIM_ARG_VALUE status=$CAIM_STATUS""#,
+    );
+    project.task(
+        "check",
+        "job",
+        "lock = 'probe'\nafter = ['probe']\nconcurrency = 'g'\ndir = 'scripts'\nenv = { ONLY_COMMAND = 'yes' }\n[[args]]\nname = 'value'\nhelp = 'value'",
+        "echo \"$ONLY_COMMAND\"; exit 7",
+    );
+    let (status, stdout, stderr) = split(project.x(&["job", "--value", "one two"]).env_remove("ONLY_COMMAND"));
+    assert_eq!(status, 7, "{stdout}{stderr}");
+    assert_eq!(stdout, "job one two status=\nyes\njob one two status=7\n[job] exit=7\n");
+}
+
+#[test]
+fn a_stalled_hook_uses_the_tasks_idle_time_and_stop_steps() {
+    let project = Project::new();
+    project.hook("hold", "echo started; exec tail -f /dev/null");
+    project.task("check", "job", "lock = 'hold'\nidle = 0.5\nstop = ['KILL:5']", "touch ran");
+    let (status, stdout, stderr) = split(&mut project.x(&["job"]));
+    assert_eq!(status, 124, "{stdout}{stderr}");
+    assert!(stderr.contains("[stop] KILL"), "{stderr}");
+    assert_eq!(stdout, "started\n[job] exit=124 (stalled)\n");
+    assert!(!project.dir.path("ran").exists());
+}
+
+#[test]
+fn hook_stdout_streams_while_stderr_stays_separate() {
+    let project = Project::new();
+    project.hook("probe", "echo live; echo diagnostic >&2; \"$CAIM\" written go 10; printf done");
+    project.task("check", "job", "lock = 'probe'", "echo ran");
+    fs::write(project.dir.path("go"), "").unwrap();
+    let mut child = spawn(&mut project.x(&["job"]));
+    assert_eq!(stdout_line(child.stdout.as_mut().unwrap()), "live\n");
+    append(&project.dir.path("go"), b"go");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.stderr, b"diagnostic\n");
+    assert_eq!(output.stdout, b"done\nran\n[job] exit=0\n");
+}
+
+#[test]
+fn interrupting_parallel_requirements_stops_every_worker_and_command() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        let project = Project::new();
+        for name in ["one", "two"] {
+            project.task("check", name, SIMPLE, "echo \"$$ $PPID\" > \"$CAIM_TASK\"; exec tail -f /dev/null");
+            fs::write(project.dir.path(name), "").unwrap();
+        }
+        project.task("check", "top", "requires = ['one', 'two']\nparallel = true", "touch ran");
+        let child = spawn(&mut project.x(&["top"]));
+        let mut pids = Vec::new();
+        for name in ["one", "two"] {
+            let ready = project.dir.path(name);
+            written(&ready);
+            let text = fs::read_to_string(ready).unwrap();
+            pids.extend(text.split_whitespace().map(|pid| pid.parse::<i32>().unwrap()));
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        let status = run(caim().args(["exit", &child.id().to_string(), "10"])).0;
+        let left: Vec<_> = pids.into_iter().filter(|&pid| alive(pid)).collect();
+        for &pid in &left {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let (code, output) = finish(child);
+        assert_eq!(status, 0, "{output}");
+        assert!(left.is_empty(), "survived {signal}: {left:?}: {output}");
+        assert_eq!(code, 128 + signal, "{output}");
+        assert_eq!(last_line(&output), format!("[top] exit={code} (interrupted)"), "{output}");
+        assert!(!project.dir.path("ran").exists());
+    }
+}
+
+#[test]
 fn a_signal_ignored_at_start_stays_ignored_between_runs() {
     let project = Project::new();
     let ready = project.dir.path("ready");
