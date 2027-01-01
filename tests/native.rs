@@ -99,6 +99,109 @@ fn kqueue_names_the_declared_source_a_write_a_creation_and_a_replacement_belong_
 }
 
 #[test]
+fn a_missing_log_is_watched_in_the_replacement_of_its_parent() {
+    let dir = TempDir::new();
+    let work = dir.path("work");
+    fs::create_dir(&work).unwrap();
+    let queue = Queue::new().unwrap();
+    let mut sources = Sources::new();
+    sources.log(&queue, &dir.text("work/run.log")).unwrap();
+
+    fs::rename(&work, dir.path("old")).unwrap();
+    fs::create_dir(&work).unwrap();
+    assert!(owners_of_next(&queue, &sources).contains(&0));
+    assert!(!service(&queue, &mut sources, 0));
+
+    append(&work.join("run.log"), b"first step\n");
+    let events = queue.wait(Some(0.0)).unwrap();
+    assert!(events.iter().any(|event| sources.owner(event) == Some(0)), "the new log went unheard");
+    assert!(service(&queue, &mut sources, 0));
+}
+
+#[test]
+fn a_recreated_parent_wakes_all_logs_that_shared_its_watch() {
+    let dir = TempDir::new();
+    let work = dir.path("work");
+    fs::create_dir(&work).unwrap();
+    let queue = Queue::new().unwrap();
+    let mut sources = Sources::new();
+    sources.log(&queue, &dir.text("work/one.log")).unwrap();
+    sources.log(&queue, &dir.text("work/two.log")).unwrap();
+
+    fs::remove_dir(&work).unwrap();
+    fs::create_dir(&work).unwrap();
+    assert_eq!(owners_of_next(&queue, &sources), BTreeSet::from([0, 1]));
+    assert!(!scan(&queue, &mut sources));
+
+    append(&work.join("one.log"), b"first step\n");
+    let events = queue.wait(Some(0.0)).unwrap();
+    let owners: BTreeSet<_> = events.iter().filter_map(|event| sources.owner(event)).collect();
+    assert_eq!(owners, BTreeSet::from([0, 1]));
+    assert!(service(&queue, &mut sources, 0));
+    assert!(!service(&queue, &mut sources, 1));
+    append(&work.join("two.log"), b"second step\n");
+    assert!(owners_of_next(&queue, &sources).contains(&1));
+    assert!(service(&queue, &mut sources, 1));
+}
+
+#[test]
+fn a_recreated_log_wakes_its_watcher_on_the_next_write() {
+    let dir = TempDir::new();
+    let log = dir.path("run.log");
+    fs::write(&log, "").unwrap();
+    let queue = Queue::new().unwrap();
+    let mut sources = Sources::new();
+    sources.log(&queue, &dir.text("run.log")).unwrap();
+
+    fs::remove_file(&log).unwrap();
+    fs::write(&log, "").unwrap();
+    assert!(owners_of_next(&queue, &sources).contains(&0));
+    assert!(!service(&queue, &mut sources, 0));
+
+    append(&log, b"first step\n");
+    let events = queue.wait(Some(0.0)).unwrap();
+    assert!(events.iter().any(|event| sources.owner(event) == Some(0)), "the write went unheard");
+    assert!(service(&queue, &mut sources, 0));
+}
+
+#[test]
+fn a_recreated_log_of_the_same_size_is_read_again_without_crediting_old_lines() {
+    let dir = TempDir::new();
+    let log = dir.path("run.log");
+    fs::write(&log, "").unwrap();
+    let queue = Queue::new().unwrap();
+    let mut sources = Sources::new();
+    sources.log(&queue, &dir.text("run.log")).unwrap();
+    append(&log, b"alpha\n");
+    assert!(owners_of_next(&queue, &sources).contains(&0));
+    assert!(service(&queue, &mut sources, 0));
+
+    for (line, progress) in [("bravo\n", true), ("alpha\n", false)] {
+        fs::remove_file(&log).unwrap();
+        fs::write(&log, line).unwrap();
+        assert!(owners_of_next(&queue, &sources).contains(&0));
+        assert_eq!(service(&queue, &mut sources, 0), progress, "{line}");
+    }
+}
+
+#[test]
+fn a_recreated_declarations_file_of_the_same_size_is_read_from_the_start() {
+    let dir = TempDir::new();
+    let declared = dir.path("watch");
+    fs::write(&declared, format!("log {}\n", dir.text("one.log"))).unwrap();
+    let queue = Queue::new().unwrap();
+    let mut sources = Sources::new();
+    sources.declarations(&queue, &dir.text("watch")).unwrap();
+    assert_eq!(sources.len(), 2);
+
+    fs::remove_file(&declared).unwrap();
+    fs::write(&declared, format!("log {}\n", dir.text("two.log"))).unwrap();
+    assert!(owners_of_next(&queue, &sources).contains(&0));
+    assert!(service(&queue, &mut sources, 0));
+    assert_eq!(sources.len(), 3);
+}
+
+#[test]
 fn declarations_written_to_the_file_add_sources_as_they_arrive() {
     let dir = TempDir::new();
     let declared = dir.path("watch");
@@ -253,6 +356,38 @@ mod clocked {
     }
 
     #[test]
+    fn a_busy_log_returns_to_the_clock_between_read_budgets() {
+        let dir = TempDir::new();
+        let log = dir.path("run.log");
+        fs::write(&log, "").unwrap();
+        let run = Run::start(10.0, logs(&[dir.text("run.log")]));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        append(&log, &vec![b' '; caim::native::READ_BUDGET as usize]);
+        append(&log, b"done\n");
+        run.step(Step::Deliver);
+        assert_eq!(run.waits(), Some(Some(0.0)));
+        run.step(Step::Advance(4.0));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+
+    #[test]
+    fn a_deadline_scan_includes_late_chunks_of_an_existing_log() {
+        let dir = TempDir::new();
+        let log = dir.path("run.log");
+        fs::write(&log, "").unwrap();
+        let run = Run::start(10.0, logs(&[dir.text("run.log")]));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        append(&log, &vec![b' '; 3 * caim::native::READ_BUDGET as usize]);
+        append(&log, b"done\n");
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+
+    #[test]
     fn a_new_kind_of_line_restarts_the_idle_time() {
         let dir = TempDir::new();
         let log = dir.path("run.log");
@@ -374,6 +509,20 @@ mod supervised {
             supervise_on(&mut clock, &plan, report).unwrap()
         });
         (waiting, steps, run)
+    }
+
+    #[test]
+    fn an_unguarded_run_waits_without_a_deadline_until_its_child_exits() {
+        let dir = TempDir::new();
+        let mut plan = quiet_command(&dir, &[]);
+        plan.idle = None;
+        let (waiting, steps, run) = start(plan);
+        assert_eq!(waiting.recv().unwrap(), None);
+        steps.send(Step::Advance(86400.0)).unwrap();
+        assert_eq!(waiting.recv().unwrap(), None);
+        fs::write(dir.path("finish.fifo"), "done\n").unwrap();
+        while steps.send(Step::Deliver).is_ok() && waiting.recv().is_ok() {}
+        assert_eq!(run.join().unwrap(), Ended::Exit(0));
     }
 
     #[test]

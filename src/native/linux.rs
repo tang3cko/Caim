@@ -82,6 +82,10 @@ impl Watch {
     pub fn token(&self) -> Token {
         Token(self.token)
     }
+
+    pub(super) fn active(&self) -> bool {
+        self.inotify.tokens.borrow().get(&self.descriptor).is_some_and(|tokens| tokens.contains(&self.token))
+    }
 }
 
 impl Drop for Watch {
@@ -278,11 +282,14 @@ impl Queue {
                 let event: libc::inotify_event =
                     unsafe { std::ptr::read_unaligned(buffer[at..].as_ptr() as *const libc::inotify_event) };
                 at += header + event.len as usize;
-                let tokens = inotify.tokens.borrow();
+                let mut tokens = inotify.tokens.borrow_mut();
                 if event.mask & libc::IN_Q_OVERFLOW != 0 {
                     found.extend(tokens.values().flatten().map(|token| Event::Changed(Token(*token))));
                 } else if let Some(sharing) = tokens.get(&event.wd) {
                     found.extend(sharing.iter().map(|token| Event::Changed(Token(*token))));
+                    if event.mask & libc::IN_IGNORED != 0 {
+                        tokens.remove(&event.wd);
+                    }
                 }
             }
         }
@@ -443,5 +450,32 @@ pub fn start(plan: &RunPlan, program: &str, output: Option<RawFd>, environment: 
             ));
         }
         Ok(pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ignored_watch_notifies_and_expires_all_its_tokens() {
+        let queue = Queue::new().unwrap();
+        let path = std::env::current_exe().unwrap();
+        let first = queue.watch(&path, false, Interest::Source).unwrap();
+        let other = queue.watch(&path, false, Interest::Source).unwrap();
+        assert_eq!(first.descriptor, other.descriptor);
+        assert!(first.active() && other.active());
+
+        let removed = unsafe { libc::inotify_rm_watch(first.inotify.fd.as_raw_fd(), first.descriptor) };
+        assert_eq!(removed, 0);
+        let events = queue.wait(Some(0.0)).unwrap();
+        for watch in [&first, &other] {
+            assert!(events.contains(&Event::Changed(watch.token())));
+            assert!(!watch.active());
+        }
+
+        let next = queue.watch(&path, false, Interest::Source).unwrap();
+        drop((first, other));
+        assert!(next.active());
     }
 }

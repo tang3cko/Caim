@@ -171,13 +171,21 @@ impl Appended {
         Ok(())
     }
 
+    pub(crate) fn invalidate(&mut self) {
+        self.identity = None;
+        self.offset = 0;
+    }
+
+    pub(crate) fn unread(&self) -> u64 {
+        self.identity.map_or(0, |state| state.size.saturating_sub(self.offset))
+    }
+
     pub fn next(&mut self, filesystem: &mut dyn FileSystem, budget: u64) -> Result<Chunk> {
         let mut chunk = Chunk::default();
         let state = match filesystem.stat(&self.file)? {
             Some(state) if state.kind == Kind::File => state,
             _ => {
-                self.identity = None;
-                self.offset = 0;
+                self.invalidate();
                 return Ok(chunk);
             }
         };
@@ -193,7 +201,7 @@ impl Appended {
             return Ok(chunk);
         };
         self.offset += bytes.len() as u64;
-        chunk.more = self.offset < state.size;
+        chunk.more = !bytes.is_empty() && self.unread() > 0;
         chunk.bytes = bytes;
         Ok(chunk)
     }
@@ -215,6 +223,14 @@ impl LogFollower {
 
     pub fn baseline(&mut self, filesystem: &mut dyn FileSystem) -> Result<()> {
         self.input.baseline(filesystem)
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.input.invalidate();
+    }
+
+    pub(crate) fn unread(&self) -> u64 {
+        self.input.unread()
     }
 
     pub fn advance(&mut self, filesystem: &mut dyn FileSystem, budget: u64) -> Result<(bool, bool)> {
@@ -599,6 +615,23 @@ mod tests {
         assert_eq!(log.advance(&mut fs, 5).unwrap(), (true, true));
         assert_eq!(log.advance(&mut fs, 5).unwrap(), (true, false));
         assert_eq!(fs.bytes_read, 14);
+    }
+
+    #[test]
+    fn truncation_during_a_read_does_not_schedule_an_empty_retry() {
+        let mut fs = Files::new();
+        let mut log = LogFollower::new("/tree/log");
+        fs.write("/tree/log", "hello\n");
+        fs.before_read = Some(Box::new(|entries, path| {
+            let entry = entries.get_mut(path).unwrap();
+            entry.bytes.clear();
+            entry.state.size = 0;
+            Ok(())
+        }));
+        assert_eq!(log.advance(&mut fs, 4).unwrap(), (false, false));
+        fs.before_read = None;
+        fs.write("/tree/log", "new\n");
+        assert_eq!(log.advance(&mut fs, 4).unwrap(), (true, false));
     }
 
     #[test]
