@@ -121,6 +121,36 @@ fn list_shows_tasks_by_group() {
 }
 
 #[test]
+fn help_and_dry_run_explain_guarding_and_shared_limits_without_running_tasks() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "quiet",
+        "quiet = true\nconcurrency = { group = 'g', mode = 'shared', limit = 2, scope = 'checkout' }",
+        "touch ran",
+    );
+    project.task("check", "top", "parallel = true\nrequires = ['quiet']\nguard = false", "touch ran");
+    let (status, help) = project.run(&["help"]);
+    assert_eq!(status, 0, "{help}");
+    assert!(help.contains("tasks:") && help.contains("quiet") && help.contains("top"), "{help}");
+    for (name, note) in [("top", "no stall guard"), ("quiet", "when required, shows its output only if it fails")] {
+        let (status, help) = project.run(&["help", name]);
+        assert_eq!(status, 0, "{help}");
+        assert!(help.contains(note), "{help}");
+        assert_eq!(project.run(&[name, "--help"]).1, help);
+    }
+    let group = "g (shared, at most 2 at once, per checkout)";
+    assert!(project.run(&["help", "quiet"]).1.contains(group));
+    let (status, plan) = project.run(&["--dry-run", "top"]);
+    assert_eq!(status, 0, "{plan}");
+    for note in [group, "stall guard: off", "output: held when required", "runs its requirements in parallel: quiet"] {
+        assert!(plan.contains(note), "{plan}");
+    }
+    assert_eq!(project.run(&["--dry-run"]).0, 64);
+    assert!(!project.dir.path("ran").exists());
+}
+
+#[test]
 fn bad_usage_is_64_before_anything_runs() {
     let project = Project::new();
     let toml = format!(
@@ -155,6 +185,10 @@ fn bad_usage_is_64_before_anything_runs() {
 #[test]
 fn a_broken_declaration_stops_everything_as_setup() {
     let cases: Vec<(&str, &str, &str, &str)> = vec![
+        ("check", "double", "[[args]]\nname='a'\nhelp='h'\n[[args]]\nname='a'\nhelp='h'", "declared twice"),
+        ("check", "switch", "[[args]]\nname='a'\nhelp='h'\nflag=true\nrequired=true", "is a flag"),
+        ("check", "switch", "[[args]]\nname='a'\nhelp='h'\nflag=true\ndefault='x'", "is a flag"),
+        ("check", "switch", "[[args]]\nname='a'\nhelp='h'\nflag=true\nchoices=['a']", "is a flag"),
         ("check", "typo", "description = \"t\"\ngaurd = true\n", "unknown field `gaurd`"),
         ("check", "layered", "description = \"t\"\nlayer = \"check\"\n", "unknown field `layer`"),
         ("Bad_Group", "grouped", SIMPLE, "group \"Bad_Group\" is not lowercase letters"),
@@ -435,6 +469,271 @@ fn an_interrupted_run_is_void() {
 }
 
 #[test]
+fn only_a_matching_launch_registration_is_stopped_on_interrupt() {
+    let project = Project::new();
+    let mut owned = Waiting::start();
+    let mut unrelated = Waiting::start();
+    let start = |pid: String| {
+        let (code, output) = run(Command::new("ps").args(["-p", &pid, "-o", "lstart="]));
+        assert_eq!(code, 0, "{output}");
+        output.trim().to_string()
+    };
+    let other = unrelated.pid();
+    let started = start(unrelated.pid_text());
+    let registry = format!(
+        "bad\nbad\t{started}\tbash\n0\t{started}\tbash\n{other}\twrong\tbash\n{other}\t{started}\t(\n\
+         {other}\t{started}\t^never$\n{}\t{}\tbash\n",
+        owned.pid(),
+        start(owned.pid_text())
+    );
+    project.task(
+        "check",
+        "job",
+        "stop = ['TERM:5']",
+        r#"printf '%s' "$REGISTRY" > "$CAIM_LAUNCH_REGISTRY"; echo ready; exec tail -f /dev/null"#,
+    );
+    let mut child = spawn(project.x(&["job"]).env("REGISTRY", registry));
+    assert_eq!(stdout_line(child.stdout.as_mut().unwrap()), "ready\n");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let (code, output) = finish(child);
+    assert_eq!(code, 143, "{output}");
+    assert_eq!(run(caim().args(["exit", &owned.pid_text(), "5"])).0, 0, "{output}");
+    assert_eq!(owned.reap(), 143);
+    assert!(unrelated.child.try_wait().unwrap().is_none());
+    unrelated.stop();
+    assert_eq!(unrelated.reap(), 0);
+}
+
+#[test]
+fn interrupting_a_hook_stops_its_process_group_and_skips_the_next_command() {
+    for stage in ["lock = 'hold'", "after = ['hold', 'later']"] {
+        let project = Project::new();
+        project.hook("hold", "echo $$ > ready; exec tail -f /dev/null");
+        project.hook("later", "touch later");
+        project.task("check", "job", stage, "touch ran");
+        let ready = project.dir.path("ready");
+        fs::write(&ready, "").unwrap();
+        let child = spawn(&mut project.x(&["job"]));
+        written(&ready);
+        let pid: i32 = fs::read_to_string(ready).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let status = run(caim().args(["exit", &child.id().to_string(), "10"])).0;
+        let left = alive(pid);
+        if left {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let (code, output) = finish(child);
+        assert_eq!(status, 0, "{stage}: {output}");
+        assert!(!left, "{stage}: hook survived: {output}");
+        assert_eq!(code, 143, "{stage}: {output}");
+        assert_eq!(last_line(&output), "[job] exit=143 (interrupted)");
+        assert!(output.contains("[stop] TERM"), "{output}");
+        assert_eq!(project.dir.path("ran").exists(), stage.starts_with("after"));
+        assert!(!project.dir.path("later").exists());
+    }
+}
+
+#[test]
+fn a_background_hook_writer_cannot_hold_a_parallel_requirement_open() {
+    let project = Project::new();
+    project.hook("hold", r#"printf diagnostic >&2; "$CAIM" written go 30 >/dev/null &"#);
+    project.task("check", "kid", "lock = 'hold'", "true");
+    project.task("check", "top", "requires = ['kid']\nparallel = true", "touch ran");
+    let go = project.dir.path("go");
+    fs::write(&go, "").unwrap();
+    let mut child = spawn(&mut project.x(&["top"]));
+    let line = stdout_line(child.stdout.as_mut().unwrap());
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "3"]));
+    append(&go, b"go");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(line, "[kid] exit=0\n");
+    assert_eq!(exited, 0);
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"[kid] diagnostic\n");
+    assert_eq!(output.stdout, b"[top] exit=0\n");
+    assert!(project.dir.path("ran").exists());
+}
+
+#[test]
+fn a_parallel_hook_stops_a_descendant_that_ignores_term() {
+    let project = Project::new();
+    project.hook("hold", r#"bash -c 'trap "" TERM; echo $$ > ready; exec tail -f /dev/null' & wait"#);
+    project.task("check", "kid", "lock = 'hold'\nstop = ['TERM:0', 'KILL:5']", "touch ran");
+    project.task("check", "top", "requires = ['kid']\nparallel = true", "touch ran");
+    let ready = project.dir.path("ready");
+    fs::write(&ready, "").unwrap();
+    let child = spawn(&mut project.x(&["top"]));
+    written(&ready);
+    let pid = fs::read_to_string(ready).unwrap();
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let exited = run(caim().args(["exit", pid.trim(), "10"])).0;
+    if exited != 0 {
+        unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+    }
+    let (code, output) = finish(child);
+    assert_eq!(exited, 0, "{output}");
+    assert_eq!(code, 143, "{output}");
+    assert!(output.contains("[kid] [stop] KILL"), "{output}");
+    assert!(!project.dir.path("ran").exists());
+}
+
+#[test]
+fn hooks_keep_the_project_directory_arguments_and_held_groups() {
+    let project = Project::new();
+    project.hook(
+        "probe",
+        r#"test -f caim.toml && test -n "$CAIM_HELD" && test -z "$ONLY_COMMAND" || exit 9
+        echo "$CAIM_TASK $CAIM_ARG_VALUE status=$CAIM_STATUS""#,
+    );
+    project.task(
+        "check",
+        "job",
+        "lock = 'probe'\nafter = ['probe']\nconcurrency = 'g'\ndir = 'scripts'\nenv = { ONLY_COMMAND = 'yes' }\n[[args]]\nname = 'value'\nhelp = 'value'",
+        "echo \"$ONLY_COMMAND\"; exit 7",
+    );
+    let (status, stdout, stderr) = split(project.x(&["job", "--value", "one two"]).env_remove("ONLY_COMMAND"));
+    assert_eq!(status, 7, "{stdout}{stderr}");
+    assert_eq!(stdout, "job one two status=\nyes\njob one two status=7\n[job] exit=7\n");
+}
+
+#[test]
+fn a_stalled_hook_uses_the_tasks_idle_time_and_stop_steps() {
+    let project = Project::new();
+    project.hook("hold", "echo started; exec tail -f /dev/null");
+    project.task("check", "job", "lock = 'hold'\nidle = 0.5\nstop = ['KILL:5']", "touch ran");
+    let (status, stdout, stderr) = split(&mut project.x(&["job"]));
+    assert_eq!(status, 124, "{stdout}{stderr}");
+    assert!(stderr.contains("[stop] KILL"), "{stderr}");
+    assert_eq!(stdout, "started\n[job] exit=124 (stalled)\n");
+    assert!(!project.dir.path("ran").exists());
+}
+
+#[test]
+fn hook_stdout_streams_while_stderr_stays_separate() {
+    let project = Project::new();
+    project.hook("probe", "echo live; echo diagnostic >&2; \"$CAIM\" written go 10; printf done");
+    project.task("check", "job", "lock = 'probe'", "echo ran");
+    fs::write(project.dir.path("go"), "").unwrap();
+    let mut child = spawn(&mut project.x(&["job"]));
+    assert_eq!(stdout_line(child.stdout.as_mut().unwrap()), "live\n");
+    append(&project.dir.path("go"), b"go");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.stderr, b"diagnostic\n");
+    assert_eq!(output.stdout, b"done\nran\n[job] exit=0\n");
+}
+
+#[test]
+fn interrupting_parallel_requirements_stops_every_worker_and_command() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        let project = Project::new();
+        for name in ["one", "two"] {
+            project.task("check", name, SIMPLE, "echo \"$$ $PPID\" > \"$CAIM_TASK\"; exec tail -f /dev/null");
+            fs::write(project.dir.path(name), "").unwrap();
+        }
+        project.task("check", "top", "requires = ['one', 'two']\nparallel = true", "touch ran");
+        let child = spawn(&mut project.x(&["top"]));
+        let mut pids = Vec::new();
+        for name in ["one", "two"] {
+            let ready = project.dir.path(name);
+            written(&ready);
+            let text = fs::read_to_string(ready).unwrap();
+            pids.extend(text.split_whitespace().map(|pid| pid.parse::<i32>().unwrap()));
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        let status = run(caim().args(["exit", &child.id().to_string(), "10"])).0;
+        let left: Vec<_> = pids.into_iter().filter(|&pid| alive(pid)).collect();
+        for &pid in &left {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let (code, output) = finish(child);
+        assert_eq!(status, 0, "{output}");
+        assert!(left.is_empty(), "survived {signal}: {left:?}: {output}");
+        assert_eq!(code, 128 + signal, "{output}");
+        assert_eq!(last_line(&output), format!("[top] exit={code} (interrupted)"), "{output}");
+        assert!(!project.dir.path("ran").exists());
+    }
+}
+
+#[test]
+fn a_full_stdout_pipe_does_not_prevent_interruption_or_stall_detection() {
+    for interrupt in [true, false] {
+        let project = Project::new();
+        let idle = if interrupt { 60 } else { 1 };
+        project.task(
+            "check",
+            "chatty",
+            &format!("idle = {idle}"),
+            "echo $$ > pid; head -c 2097152 /dev/zero; echo ready > ready; exec tail -f /dev/null",
+        );
+        let ready = project.dir.path("ready");
+        fs::write(&ready, "").unwrap();
+        let mut child = spawn(&mut project.x(&["chatty"]));
+        let ready_status = run(caim().args(["written", &ready.to_string_lossy(), "5"])).0;
+        if interrupt {
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        }
+        let exit = run(caim().args(["exit", &child.id().to_string(), "5"])).0;
+        drop(child.stdout.take());
+        let (code, output) = finish(child);
+        assert_eq!(ready_status, 0, "output blocked the command: {output}");
+        assert_eq!(exit, 0, "caim waited for its stdout reader: {output}");
+        assert_eq!(code, if interrupt { 143 } else { 124 }, "{output}");
+        assert!(output.contains("[stop] TERM"), "{output}");
+        let pid = fs::read_to_string(project.dir.path("pid")).unwrap().trim().parse().unwrap();
+        assert!(!alive(pid));
+    }
+}
+
+#[test]
+fn a_full_pipe_shared_by_output_and_diagnostics_does_not_block_shutdown() {
+    let project = Project::new();
+    project.task("check", "chatty", SIMPLE, "head -c 2097152 /dev/zero; echo ready > ready; exec tail -f /dev/null");
+    let ready = project.dir.path("ready");
+    fs::write(&ready, "").unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    let mut child = project.x(&["chatty"]).stdout(write.try_clone().unwrap()).stderr(write).spawn().unwrap();
+    let ready_status = run(caim().args(["written", &ready.to_string_lossy(), "5"])).0;
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let exit = run(caim().args(["exit", &child.id().to_string(), "5"])).0;
+    drop(read);
+    let code = status_of(child.wait().unwrap());
+    assert_eq!(ready_status, 0);
+    assert_eq!(exit, 0);
+    assert_eq!(code, 143);
+}
+
+#[test]
+fn a_continuous_stream_of_one_line_shape_still_stalls() {
+    let project = Project::new();
+    project.task("check", "repeat", "idle = 0.25", "exec yes same");
+    let child = project.x(&["repeat"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "10"]));
+    if exited != 0 {
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    }
+    let (code, output) = finish(child);
+    assert_eq!(exited, 0, "{output}");
+    assert_eq!(code, 124, "{output}");
+    assert!(output.contains("made no progress"), "{output}");
+}
+
+#[test]
+fn a_reader_that_resumes_receives_the_entire_backlog_in_order() {
+    let project = Project::new();
+    project.task("check", "buffer", SIMPLE, "echo first; head -c 3145728 /dev/zero; echo last; echo ready > ready");
+    let ready = project.dir.path("ready");
+    fs::write(&ready, "").unwrap();
+    let child = spawn(&mut project.x(&["buffer"]));
+    let (ready_status, message) = run(caim().args(["written", &ready.to_string_lossy(), "10"]));
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(ready_status, 0, "{message}");
+    assert!(output.status.success());
+    let body = output.stdout.strip_prefix(b"first\n").unwrap().strip_suffix(b"last\n[buffer] exit=0\n").unwrap();
+    assert_eq!(body.len(), 3145728);
+    assert!(body.iter().all(|&byte| byte == 0));
+}
+
+#[test]
 fn a_signal_ignored_at_start_stays_ignored_between_runs() {
     let project = Project::new();
     let ready = project.dir.path("ready");
@@ -503,6 +802,34 @@ fn a_leftover_holding_the_output_does_not_hold_the_run() {
 }
 
 #[test]
+fn only_output_already_buffered_when_the_command_exits_is_forwarded() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "forks",
+        SIMPLE,
+        r#"(
+            "$CAIM" written go 30 >/dev/null || exit 1
+            if echo late | cat 2>/dev/null; then echo open > result; else echo closed > result; fi
+        ) &
+        echo early"#,
+    );
+    let go = project.dir.path("go");
+    let result = project.dir.path("result");
+    fs::write(&go, "").unwrap();
+    fs::write(&result, "").unwrap();
+    let child = spawn(&mut project.x(&["forks"]));
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "10"]));
+    append(&go, b"go");
+    let (code, output) = finish(child);
+    assert_eq!(exited, 0, "{output}");
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(output, "early\n[forks] exit=0\n");
+    written(&result);
+    assert_eq!(fs::read_to_string(result).unwrap(), "closed\n");
+}
+
+#[test]
 fn a_reader_that_leaves_early_does_not_end_the_supervision() {
     let project = Project::new();
     project.task(
@@ -551,6 +878,34 @@ fn dry_run_shows_the_plan_and_runs_nothing() {
     assert!(stdout.contains("  holds: editor (alone, per project)\n"), "{stdout}");
     assert_eq!(project.run(&["--dry-run", "top", "--bogus"]).0, 64, "arguments are still checked");
     assert_eq!(project.run(&["top", "--dry-run"]).0, 64, "after a task, --dry-run is the task's own option");
+}
+
+#[test]
+fn dry_run_displays_argument_values_and_only_the_names_of_environment_entries() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "build",
+        "env = { BUILD_ENV = 'declared-sentinel' }\n[[args]]\nname = 'tag'\nhelp = 'the tag'",
+        r#"test "$BUILD_ENV" = declared-sentinel && test "$EXTRA_ENV" = inherited-sentinel && test -n "$CAIM_ARG_TAG""#,
+    );
+    let argument = "--tag=example\nsecond line";
+    for dry in [true, false] {
+        let mut command = project.x(&[]);
+        if dry {
+            command.arg("--dry-run");
+        }
+        let (status, stdout, stderr) = split(command.args(["build", argument]).env("EXTRA_ENV", "inherited-sentinel"));
+        assert_eq!(status, 0, "{stdout}{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        assert!(!stdout.contains("sentinel") && !stdout.contains("EXTRA_ENV"), "{stdout}");
+        if dry {
+            assert!(stdout.contains("  args: CAIM_ARG_TAG=\"example\\nsecond line\"\n"), "{stdout}");
+            assert!(stdout.contains("  env: BUILD_ENV\n"), "{stdout}");
+        } else {
+            assert_eq!(stdout, "[build] exit=0\n");
+        }
+    }
 }
 
 #[test]
@@ -669,6 +1024,100 @@ fn a_task_runs_once_for_each_set_of_arguments() {
     let names: Vec<&str> = stdout.lines().filter(|line| !line.starts_with(' ')).collect();
     assert_eq!(names, ["build", "build", "perfcheck"], "{stdout}");
     assert!(stdout.contains("  args: CAIM_ARG_CLEAN=\"1\" CAIM_ARG_CONFIGURATION=\"Debug\"\n"), "{stdout}");
+}
+
+#[test]
+fn argument_values_that_look_like_options_do_not_merge_runs() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "pair",
+        "description = 'pair'\n[[args]]\nname = 'a'\nhelp = 'h'\n[[args]]\nname = 'b'\nhelp = 'h'\n",
+        r#"echo "$CAIM_ARG_A|$CAIM_ARG_B" >> "$ORDER""#,
+    );
+    project.task(
+        "check",
+        "fan",
+        "description = 'fan'\nparallel = true\n\
+         requires = [{ task = 'pair', args = { a = 'x --b=y', b = 'z' } }, \
+                     { task = 'pair', args = { a = 'x', b = 'y --b=z' } }]\n",
+        "true",
+    );
+    let args = ["pair", "--a=x --b=y", "--b=z", "pair", "--a=x", "--b=y --b=z", "pair", "--a=x --b=y", "--b=z"];
+    let (status, order, output) = ordered(&project, &args);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(order, "x --b=y|z\nx|y --b=z\n");
+
+    let (status, stdout, stderr) = split(project.x(&["--dry-run"]).args(args));
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout.lines().filter(|line| *line == "pair").count(), 2, "{stdout}");
+
+    let (status, order, output) = ordered(&project, &["fan"]);
+    assert_eq!(status, 0, "{output}");
+    let mut pairs: Vec<_> = order.lines().collect();
+    pairs.sort();
+    assert_eq!(pairs, ["x --b=y|z", "x|y --b=z"]);
+}
+
+#[test]
+fn parallel_requirements_distinguish_omitted_choices_from_empty_arguments() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "build",
+        "description = 'build'\n[[args]]\nname = 'mode'\nhelp = 'h'\nchoices = ['a', 'b']\n\
+         [[args]]\nname = 'tag'\nhelp = 'h'\ndefault = 'latest'\n",
+        r#"echo "mode=$CAIM_ARG_MODE tag=$CAIM_ARG_TAG" >> "$ORDER""#,
+    );
+    for (name, parallel) in [("serial", false), ("fan", true)] {
+        project.task(
+            "check",
+            name,
+            &format!(
+                "description = 'top'\nparallel = {parallel}\n\
+                 requires = [{{ task = 'build', args = {{ tag = '' }} }}]\n"
+            ),
+            "true",
+        );
+    }
+    let (status, order, output) = ordered(&project, &["build", "--mode="]);
+    assert_eq!(status, 64, "{output}");
+    assert_eq!(order, "");
+    for args in [&["build", "--tag="][..], &["serial"], &["fan"]] {
+        let (status, order, output) = ordered(&project, args);
+        assert_eq!(status, 0, "{args:?} {output}");
+        assert_eq!(order, "mode= tag=\n", "{args:?}");
+    }
+}
+
+#[test]
+fn parallel_workers_receive_true_and_false_flags_as_distinct_runs() {
+    let project = Project::new();
+    project.task("check", "build", BUILD, BUILD_RUN);
+    project.task(
+        "check",
+        "fan",
+        "parallel = true\nrequires = [{task='build', args={clean=true}}, {task='build', args={clean=false}}]",
+        "true",
+    );
+    let (status, order, output) = ordered(&project, &["fan", "build", "--clean", "fan"]);
+    assert_eq!(status, 0, "{output}");
+    let mut runs: Vec<_> = order.lines().collect();
+    runs.sort();
+    assert_eq!(runs, ["build Release clean=", "build Release clean=1"]);
+}
+
+#[test]
+fn a_failed_nested_requirement_prevents_all_parallel_workers() {
+    let project = Project::new();
+    project.task("check", "base", SIMPLE, "exit 9");
+    project.task("check", "nested", "requires = ['base']", "touch ran");
+    project.task("check", "sibling", SIMPLE, "touch ran");
+    project.task("check", "top", "requires = ['sibling', 'nested']\nparallel = true", "touch ran");
+    let (status, output) = project.run(&["top"]);
+    assert_eq!(status, 9, "{output}");
+    assert!(output.contains("[base] exit=9") && output.contains("[top] exit=9"), "{output}");
+    assert!(!project.dir.path("ran").exists());
 }
 
 #[test]
@@ -866,7 +1315,12 @@ fn the_shared_holders_of_one_group_agree_on_its_limit() {
 fn a_busy_group_refuses_a_run_that_asks_to_be_refused() {
     let project = Project::new();
     let scratch = TempDir::new();
-    project.task("check", "first", "description = \"t\"\nconcurrency = \"editor\"\n", HOLDS);
+    project.task(
+        "check",
+        "first",
+        "concurrency = 'editor'\nenv = { MARKER = 'env-sentinel' }\n[[args]]\nname = 'tag'\nhelp = 'the tag'",
+        HOLDS,
+    );
     project.task("check", "second", &format!("description = \"t\"\n{REFUSING}"), "touch \"$MARK\"");
     project.task(
         "check",
@@ -874,13 +1328,14 @@ fn a_busy_group_refuses_a_run_that_asks_to_be_refused() {
         "description = \"t\"\n[concurrency]\ngroup = \"assets\"\non_busy = \"refuse\"\n",
         "echo other",
     );
-    let holder = Holder::start(project.x(&["first"]), "first", &scratch.0);
+    let holder = Holder::start(project.x(&["first", "--tag=arg-sentinel"]), "first", &scratch.0);
     let mark = scratch.path("ran");
     let (status, stdout, stderr) = split(project.x(&["second"]).env("MARK", &mark));
     assert_eq!(status, 75, "{stdout}{stderr}");
     let checkout = project.dir.0.display().to_string();
     assert!(stderr.contains("editor is held by first (pid "), "{stderr}");
     assert!(stderr.contains(&format!("in {checkout}")), "{stderr}");
+    assert!(!stdout.contains("sentinel") && !stderr.contains("sentinel"), "{stdout}{stderr}");
     assert_eq!(last_line(&stdout), "[second] exit=75 (busy: editor)", "{stdout}");
     assert!(!mark.exists());
     let (status, output) = project.run(&["other"]);
@@ -1248,6 +1703,127 @@ fn an_unguarded_task_reads_from_the_terminal() {
 }
 
 #[test]
+fn explicit_idle_overrides_the_environment_then_the_default() {
+    let project = Project::new();
+    for (name, config) in [("normal", SIMPLE), ("custom", "idle = 12.5")] {
+        project.task("check", name, config, r#"echo "$CAIM_STALL_SECONDS""#);
+    }
+    for (name, env, expected) in [
+        ("normal", None, "180"),
+        ("normal", Some("75"), "75"),
+        ("custom", Some("75"), "12.5"),
+        ("custom", Some("bad"), "12.5"),
+    ] {
+        let mut command = project.x(&[name]);
+        if let Some(value) = env {
+            command.env("CAIM_STALL_SECONDS", value);
+        }
+        assert_eq!(run(&mut command), (0, format!("{expected}\n[{name}] exit=0\n")));
+    }
+}
+
+#[test]
+fn an_invalid_inherited_idle_prevents_even_the_lock_hook() {
+    let project = Project::new();
+    project.hook("hold", "touch locked");
+    project.task("check", "job", "lock = 'hold'", "touch ran");
+    for value in ["", "0", "-1", "NaN", "inf", "bad"] {
+        let (status, output) = run(project.x(&["job"]).env("CAIM_STALL_SECONDS", value));
+        assert_eq!(status, 78, "{value}: {output}");
+        assert!(output.contains("CAIM_STALL_SECONDS"), "{output}");
+        assert!(!project.dir.path("locked").exists());
+        assert!(!project.dir.path("ran").exists());
+    }
+}
+
+#[test]
+fn on_stall_runs_in_the_project_before_after_hooks() {
+    let project = Project::new();
+    project.hook(
+        "diagnose",
+        r#"
+        kill -0 "$CAIM_PID" || exit 9
+        echo "$CAIM_TASK:$CAIM_PID:$CAIM_ARG_TAG:${COMMAND_ONLY-unset}" >> order
+        echo "diagnostic"
+        exit 7
+    "#,
+    );
+    project.written(
+        r#"
+[hooks.report]
+run = 'echo "after:$CAIM_STATUS" >> order'
+[tasks.build]
+dir = "scripts"
+run = 'echo $$ > ../pid; exec sleep 30'
+on_stall = "diagnose"
+after = ["report"]
+idle = 1
+env = {COMMAND_ONLY = "private"}
+[[tasks.build.args]]
+name = "tag"
+help = "the tag"
+"#,
+    );
+    let (status, plan) = project.run(&["--dry-run", "build", "--tag=example"]);
+    assert_eq!(status, 0, "{plan}");
+    assert!(plan.contains("on_stall hook: diagnose"), "{plan}");
+    let (status, help) = project.run(&["build", "--help"]);
+    assert_eq!(status, 0, "{help}");
+    assert!(help.contains("runs the diagnose hook on a stall"), "{help}");
+    project.untouched(&[]);
+    let (status, stdout, stderr) = split(project.x(&["build", "--tag=example"]).env_remove("COMMAND_ONLY"));
+    assert_eq!(status, 124, "{stdout}{stderr}");
+    let pid = fs::read_to_string(project.dir.path("pid")).unwrap();
+    let order = fs::read_to_string(project.dir.path("order")).unwrap();
+    assert_eq!(order, format!("build:{}:example:unset\nafter:124\n", pid.trim()), "{stderr}");
+    assert!(stderr.contains("diagnostic") && stderr.contains("[on_stall] exit 7"), "{stderr}");
+    assert_eq!(stdout, "[build] exit=124 (stalled)\n");
+    assert!(!alive(pid.trim().parse().unwrap()));
+}
+
+#[test]
+fn on_stall_requires_a_known_hook_and_a_guarded_task() {
+    for (settings, message) in
+        [("on_stall = 'absent'", "no hook absent"), ("on_stall = 'diagnose'\nguard = false", "on_stall requires")]
+    {
+        let project = Project::new();
+        project.hook("diagnose", "touch ran");
+        project.task("check", "build", settings, "touch ran");
+        let (status, output) = project.run(&["build"]);
+        assert_eq!(status, 78, "{output}");
+        assert!(output.contains(message), "{output}");
+        project.untouched(&[]);
+    }
+}
+
+#[test]
+fn on_stall_does_not_recurse_into_lock_or_after_hooks() {
+    for setting in ["lock = 'hang'", "after = ['hang']"] {
+        let project = Project::new();
+        project.hook("diagnose", "touch sampled");
+        project.hook("hang", "exec sleep 30");
+        project.written(&format!("\n[tasks.build]\nrun = 'true'\non_stall = 'diagnose'\nidle = 0.5\n{setting}\n"));
+        let (status, output) = project.run(&["build"]);
+        assert_eq!(status, 124, "{output}");
+        assert!(output.contains("the hang hook"), "{output}");
+        project.untouched(&[]);
+    }
+}
+
+#[test]
+fn on_stall_keeps_parallel_diagnostics_on_stderr() {
+    let project = Project::new();
+    project.hook("diagnose", "echo diagnostic");
+    project.task("check", "kid", "on_stall = 'diagnose'\nidle = 0.25\nquiet = true", "exec sleep 30");
+    project.task("check", "top", "requires = ['kid']\nparallel = true", "touch ran");
+    let (status, stdout, stderr) = split(&mut project.x(&["top"]));
+    assert_eq!(status, 124, "{stdout}{stderr}");
+    assert_eq!(stderr.matches("[kid] diagnostic\n").count(), 1, "{stderr}");
+    assert!(!stdout.contains("diagnostic"), "{stdout}");
+    project.untouched(&[]);
+}
+
+#[test]
 fn a_task_declares_its_idle_time_and_stop_steps() {
     let project = Project::new();
     project.task(
@@ -1425,6 +2001,253 @@ fn a_task_can_be_a_lua_script() {
 }
 
 #[test]
+fn a_script_can_remove_its_declared_log_and_folder_before_returning() {
+    let project = Project::new();
+    lua_task(
+        &project,
+        "clear",
+        "",
+        r#"for i = 1, 8 do
+            local work = "work-" .. i
+            assert(os.execute("mkdir " .. work))
+            local log = work .. "/run.log"
+            assert(io.open(log, "w")):close()
+            assert(caim.declare("log", log))
+            local ended, status = caim.run{ "rm", "-r", work, output = "cleanup.log" }
+            assert(ended == "exit" and status == 0)
+        end"#,
+    );
+    let (status, output) = project.run(&["clear"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(last_line(&output), "[clear] exit=0");
+    project.untouched(&["cleanup.log"]);
+}
+
+#[test]
+fn lua_run_owns_the_inherited_idle_interval_through_diagnosis_and_stop() {
+    let project = Project::new();
+    project.hook("outer", "touch outer");
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.5\non_stall = 'outer'",
+        r#"
+        local reason, status = caim.run{
+            "sh", "-c", "trap '' TERM; echo $$ > pid; exec sleep 10",
+            output = "child.log", steps = {"TERM:0.7", "KILL:2"},
+            on_stall = [[kill -0 "$CAIM_PID" && echo "$CAIM_PID" >> samples; sleep 0.7; echo done >> samples]]
+        }
+        print(reason, status)
+        return 9
+        "#,
+    );
+    let (status, stdout, stderr) = split(&mut project.x(&["build"]));
+    assert_eq!(status, 9, "{stdout}{stderr}");
+    assert!(stdout.contains("stall\t137") && stdout.contains("[build] exit=9"), "{stdout}");
+    assert!(!project.dir.path("outer").exists());
+    let pid = fs::read_to_string(project.dir.path("pid")).unwrap();
+    assert_eq!(fs::read_to_string(project.dir.path("samples")).unwrap(), format!("{pid}done\n"));
+    assert!(!alive(pid.trim().parse().unwrap()));
+}
+
+#[test]
+fn lua_run_can_make_progress_in_a_log_only_the_child_watches() {
+    let project = Project::new();
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.6",
+        r#"
+        local reason, status = caim.run{
+            "sh", "-c", [[for stage in start compile link package finish; do echo "$stage" >> progress; sleep 0.2; done]],
+            output = "child.log", logs = {"progress"}
+        }
+        assert(reason == "exit" and status == 0)
+        "#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("progress")).unwrap(), "start\ncompile\nlink\npackage\nfinish\n");
+}
+
+#[test]
+fn lua_run_honors_longer_child_intervals_including_deferred_cleanup() {
+    let project = Project::new();
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.4",
+        r#"
+        local function run(name)
+            local reason, status = caim.run{ "sleep", "0.65", output = name, idle = 3 }
+            assert(reason == "exit" and status == 0)
+            local f = assert(io.open("completed", "a"))
+            f:write(name, "\n")
+            f:close()
+        end
+        caim.defer(function() run("cleanup") end)
+        run("first")
+        run("second")
+        "#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("completed")).unwrap(), "first\nsecond\ncleanup\n");
+}
+
+#[test]
+fn lua_run_hands_the_guard_back_before_the_next_lua_wait() {
+    let project = Project::new();
+    project.hook("outer", "echo outer >> samples");
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.4\non_stall = 'outer'",
+        r#"
+        local reason, status = caim.run{ "sleep", "0.65", output = "child.log", idle = 3 }
+        assert(reason == "exit" and status == 0)
+        local pid = caim.spawn{ "sleep", "5" }
+        local f = assert(io.open("waiting", "w"))
+        f:write(pid)
+        f:close()
+        caim.exit(pid)
+        "#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 124, "{output}");
+    assert!(project.dir.path("waiting").exists(), "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("samples")).unwrap(), "outer\n");
+    assert_eq!(last_line(&output), "[build] exit=124 (stalled)");
+}
+
+#[test]
+fn nested_run_through_the_cli_defers_the_task_guard() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "build",
+        "idle = 0.5",
+        r#"exec "$CAIM" run --idle 3 --output log --outcome result --step TERM:2 -- sleep 0.85"#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("result")).unwrap(), "exit 0\n");
+}
+
+#[test]
+fn nested_run_keeps_its_registration_across_a_change_of_directory() {
+    let project = Project::new();
+    for tmp in ["scratch", "scripts/scratch"] {
+        fs::create_dir(project.dir.path(tmp)).unwrap();
+    }
+    lua_task(
+        &project,
+        "build",
+        "dir = 'scripts'\nidle = 0.5",
+        r#"
+        local reason, status = caim.run{ "sleep", "0.85", idle = 3, output = "log" }
+        assert(reason == "exit" and status == 0)
+        "#,
+    );
+    let (status, output) = run(project.x(&["build"]).current_dir(&project.dir.0).env("TMPDIR", "scratch"));
+    assert_eq!(status, 0, "{output}");
+    for tmp in ["scratch", "scripts/scratch"] {
+        assert_eq!(fs::read_dir(project.dir.path(tmp)).unwrap().count(), 0, "{tmp}");
+    }
+}
+
+#[test]
+fn nested_run_from_lua_yields_to_the_next_task_guard() {
+    let project = Project::new();
+    project.task("check", "leaf", "idle = 3", "exec sleep 0.85");
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.5",
+        r#"
+        local reason, status = caim.run{os.getenv("CAIM"), "leaf", output = "log"}
+        assert(reason == "exit" and status == 0, reason)
+    "#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("log")).unwrap(), "[leaf] exit=0\n");
+}
+
+#[test]
+fn nested_run_from_lua_leaves_only_the_innermost_diagnostic_active() {
+    let project = Project::new();
+    project.hook("outer", "echo outer >> sampled");
+    fs::write(
+        project.dir.path("inner.lua"),
+        r#"
+        local reason, status = caim.run{
+            "sleep", "6", output = "inner.log", idle = 0.9, on_stall = "echo inner >> sampled"
+        }
+        assert(reason == "stall" and status == 143)
+    "#,
+    )
+    .unwrap();
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.4\non_stall = 'outer'",
+        r#"
+        local reason, status = caim.run{
+            os.getenv("CAIM"), "script", "inner.lua", output = "middle.log",
+            idle = 0.5, on_stall = "echo middle >> sampled"
+        }
+        assert(reason == "exit" and status == 0, reason)
+    "#,
+    );
+    let (status, output) = project.run(&["build"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("sampled")).unwrap(), "inner\n");
+}
+
+#[test]
+fn interrupting_a_nested_run_during_diagnosis_reaps_every_level() {
+    let project = Project::new();
+    let scratch = TempDir::new();
+    let ready = project.dir.path("diagnosing");
+    fs::write(&ready, "").unwrap();
+    project.hook("outer", "touch outer");
+    lua_task(
+        &project,
+        "build",
+        "idle = 0.5\non_stall = 'outer'",
+        r#"
+        caim.defer(function()
+            local file = assert(io.open("cleaned", "w"))
+            file:write("done")
+            file:close()
+        end)
+        caim.run{
+            "sleep", "10", output = "log", idle = 0.8,
+            on_stall = [[echo "$PPID $CAIM_PID $$" > diagnosing; exec sleep 10]]
+        }
+        error("unreachable")
+    "#,
+    );
+    let child = spawn(project.x(&["build"]).env("TMPDIR", &scratch.0));
+    let (ready_status, _) = run(caim().args(["written", &project.dir.text("diagnosing"), "5"]));
+    if ready_status == 0 {
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    }
+    let (status, output) = finish(child);
+    assert_eq!(ready_status, 0, "{output}");
+    assert_eq!(status, 130, "{output}");
+    assert!(!output.contains("unreachable") && !project.dir.path("outer").exists(), "{output}");
+    assert_eq!(fs::read_to_string(project.dir.path("cleaned")).unwrap(), "done");
+    let pids = fs::read_to_string(ready).unwrap();
+    assert_eq!(pids.split_whitespace().count(), 3);
+    for pid in pids.split_whitespace() {
+        assert!(!alive(pid.parse().unwrap()), "remaining pid {pid}: {output}");
+    }
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+#[test]
 fn a_script_task_that_stops_making_progress_is_stopped() {
     let project = Project::new();
     lua_task(
@@ -1516,6 +2339,27 @@ fn a_quiet_requirement_shows_its_output_only_when_it_fails() {
     let (status, stdout, stderr) = split(&mut project.x(&["import"]));
     assert_eq!(status, 0, "{stdout}{stderr}");
     assert_eq!(stdout, "importing\n[import] exit=0\n", "named on the line, it shows its output");
+}
+
+#[test]
+fn quiet_replays_only_what_a_failed_requirement_printed() {
+    for parallel in [true, false] {
+        let project = Project::new();
+        project.task(
+            "check",
+            "prepare",
+            "quiet = true\nenv = { EMITTED = 'printed-sentinel', OTHER = 'private-sentinel' }",
+            r#"echo "$EMITTED"; echo "diagnostic" >&2; exit "$RESULT""#,
+        );
+        project.task("check", "top", &format!("requires = ['prepare']\nparallel = {parallel}"), "true");
+        for code in [0, 7] {
+            let (status, output) = run(project.x(&["top"]).env("RESULT", code.to_string()));
+            assert_eq!(status, code, "{output}");
+            assert_eq!(output.matches("printed-sentinel").count(), usize::from(code != 0), "{output}");
+            assert_eq!(output.matches("diagnostic").count(), usize::from(code != 0), "{output}");
+            assert!(!output.contains("private-sentinel"), "{output}");
+        }
+    }
 }
 
 #[test]

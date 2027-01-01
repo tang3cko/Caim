@@ -56,6 +56,52 @@ fn the_exit_status_of_a_process() {
 }
 
 #[test]
+fn child_environment_overrides_are_local_to_each_spawn_or_run() {
+    let dir = TempDir::new();
+    let source = r#"
+        local path = caim.args.dir .. "/log"
+        local show = 'printf "%s" "$CASE_VALUE"'
+        local pid = caim.spawn{ "sh", "-c", show, output=path, env={ CASE_VALUE="first value" } }
+        print(caim.exit(pid))
+        print(io.open(path):read("a"))
+        print(caim.run{ "sh", "-c", show, output=path, env={ CASE_VALUE="second value" } })
+        print(io.open(path):read("a"))
+        print(caim.run{ "sh", "-c", show, output=path })
+        print(io.open(path):read("a"))
+    "#;
+    let (status, output) = run(script(&dir, source).env("CASE_VALUE", "original"));
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(output, "0\nfirst value\nexit\t0\nsecond value\nexit\t0\noriginal\n");
+}
+
+#[test]
+fn invalid_commands_and_output_paths_fail_before_running() {
+    let dir = TempDir::new();
+    for operation in ["spawn", "run"] {
+        let source = format!(
+            r#"
+            local start = caim.{operation}
+            local ok, message = pcall(start, {{}})
+            assert(not ok and tostring(message):find("needs a command"), tostring(message))
+            ok, message = pcall(start, {{ "touch", caim.args.dir .. "/ran", output=caim.args.dir .. "/missing/log" }})
+            assert(not ok and tostring(message):find("missing/log"), tostring(message))
+            "#
+        );
+        assert_eq!(run(&mut script(&dir, &source)), (0, String::new()));
+        assert!(!dir.path("ran").exists());
+    }
+}
+
+#[test]
+fn a_bad_line_pattern_fails_even_before_the_file_exists() {
+    let dir = TempDir::new();
+    let source = r#"caim.line(caim.args.dir .. "/missing/log", "(")"#;
+    let (status, output) = run(&mut script(&dir, source));
+    assert_eq!(status, 64, "{output}");
+    assert!(output.contains("invalid regular expression"), "{output}");
+}
+
+#[test]
 fn a_line_that_never_comes_ends_with_its_process() {
     let dir = TempDir::new();
     let source = r#"
@@ -66,6 +112,45 @@ fn a_line_that_never_comes_ends_with_its_process() {
         print(caim.line(log, "^ALL DONE$", pid))
     "#;
     assert_eq!(run(&mut script(&dir, source)), (0, "false\ntrue\n".into()));
+}
+
+#[test]
+fn line_distinguishes_an_omitted_pid_from_an_invalid_one() {
+    let dir = TempDir::new();
+    fs::write(dir.path("run.log"), "READY\n").unwrap();
+    let source = r#"
+        local log = caim.args.dir .. "/run.log"
+        print(caim.line(log, "^READY$"), caim.line(log, "^READY$", nil))
+    "#;
+    assert_eq!(run(&mut script(&dir, source)), (0, "true\ttrue\n".into()));
+    for value in ["'bad'", "1.5", "2147483648", "false", "0", "-1"] {
+        let source = format!("print(caim.line(caim.args.dir .. '/run.log', '^READY$', {value}))");
+        let (status, output) = run(&mut script(&dir, &source));
+        assert_eq!(status, 64, "{value}: {output}");
+        assert!(output.contains("pid"), "{value}: {output}");
+    }
+}
+
+#[test]
+fn exit_and_first_require_positive_integer_pids() {
+    let dir = TempDir::new();
+    for source in ["caim.exit(0)", "caim.exit(-1)", "caim.first{ 0 }", "caim.first{ 'bad' }", "caim.first{}"] {
+        let (status, output) = run(&mut script(&dir, source));
+        assert_eq!(status, 64, "{source}: {output}");
+        assert!(output.contains("pid"), "{source}: {output}");
+    }
+}
+
+#[test]
+fn stop_checks_the_pid_before_the_signal_steps() {
+    let dir = TempDir::new();
+    let source = r#"
+        for _, pid in ipairs({ 0, -1, 1.5, "1", 2147483648 }) do
+            local ok, why = pcall(caim.stop, pid, {})
+            assert(not ok and tostring(why):find("pid"), tostring(why))
+        end
+    "#;
+    assert_eq!(run(&mut script(&dir, source)), (0, String::new()));
 }
 
 #[test]
@@ -191,13 +276,99 @@ fn run_takes_its_idle_from_the_task() {
     let source = r#"print(caim.run{ "true", output = caim.args.dir .. "/run.log" })"#;
     assert_eq!(run(script(&dir, source).env_remove("CAIM_STALL_SECONDS")), (0, "exit\t0\n".into()));
     assert_eq!(run(script(&dir, source).env("CAIM_STALL_SECONDS", "30")), (0, "exit\t0\n".into()));
-    let (status, output) = run(script(&dir, source).env("CAIM_STALL_SECONDS", "soon"));
-    assert_eq!(status, 125);
-    assert!(output.contains("CAIM_STALL_SECONDS"), "{output}");
-    let given = r#"caim.run{ "true", output = caim.args.dir .. "/run.log", idle = 0 }"#;
-    let (status, output) = run(&mut script(&dir, given));
-    assert_eq!(status, 125);
-    assert!(output.contains("idle"), "{output}");
+    let given = r#"print(caim.run{ "true", output = caim.args.dir .. "/run.log", idle = 30 })"#;
+    assert_eq!(run(script(&dir, given).env("CAIM_STALL_SECONDS", "bad")), (0, "exit\t0\n".into()));
+}
+
+#[test]
+fn run_rejects_invalid_idle_settings_before_opening_output() {
+    let dir = TempDir::new();
+    fs::write(dir.path("run.log"), "unchanged").unwrap();
+    for idle in ["-1", "0", "math.huge", "0/0"] {
+        let source = format!(r#"caim.run{{ "true", output = caim.args.dir .. "/run.log", idle = {idle} }}"#);
+        let (status, output) = run(script(&dir, &source).env("CAIM_STALL_SECONDS", "30"));
+        assert_eq!(status, 125, "{idle}: {output}");
+        assert!(output.contains("idle"), "{idle}: {output}");
+        assert_eq!(fs::read_to_string(dir.path("run.log")).unwrap(), "unchanged");
+    }
+    let source = r#"caim.run{ "true", output = caim.args.dir .. "/run.log" }"#;
+    for idle in ["-1", "0", "inf", "NaN", "", "soon"] {
+        let (status, output) = run(script(&dir, source).env("CAIM_STALL_SECONDS", idle));
+        assert_eq!(status, 125, "{idle}: {output}");
+        assert!(output.contains("CAIM_STALL_SECONDS"), "{idle}: {output}");
+        assert_eq!(fs::read_to_string(dir.path("run.log")).unwrap(), "unchanged");
+    }
+}
+
+#[test]
+fn lua_run_releases_its_registration_on_all_return_paths() {
+    for (spec, expected) in [
+        (r#""sh", "-c", "exit 7""#, "true\texit\t7"),
+        (r#""sleep", "5", idle = 0.25"#, "true\tstall\t143"),
+        (r#""sleep", "5", logs = {"bad\0path"}"#, "true\tunavailable"),
+        (r#""/missing/command""#, "false"),
+    ] {
+        let dir = TempDir::new();
+        let registry = dir.path("watchers");
+        fs::create_dir(&registry).unwrap();
+        fs::write(registry.join("other"), "live").unwrap();
+        let source = format!(
+            r#"
+            print(pcall(caim.run, {{ {spec}, output = "out" }}))
+            local f = assert(io.open("finished", "w"))
+            f:write("finished")
+            f:close()
+            caim.exit(caim.spawn{{ "sh", "-c", '"$CAIM" written gate 5' }})
+        "#
+        );
+        fs::write(dir.path("finished"), "").unwrap();
+        fs::write(dir.path("gate"), "").unwrap();
+        let child = spawn(
+            script(&dir, &source)
+                .env("CAIM_WATCHERS", &registry)
+                .env("CAIM", env!("CARGO_BIN_EXE_caim"))
+                .current_dir(&dir.0),
+        );
+        let ready = run(caim().args(["written", &dir.text("finished"), "5"]));
+        let registered = registry.join(child.id().to_string()).exists();
+        append(&dir.path("gate"), b"go");
+        let (status, output) = finish(child);
+        assert_eq!((ready.0, status), (0, 0), "{spec}: {output}");
+        assert!(output.contains(expected), "{spec}: {output}");
+        assert!(!registered, "{spec}: still registered after returning");
+        assert_eq!(fs::read_dir(&registry).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(registry.join("other")).unwrap(), "live");
+    }
+}
+
+#[test]
+fn lua_run_fails_before_launch_if_the_parent_cannot_be_notified() {
+    let dir = TempDir::new();
+    fs::write(dir.path("blocked"), "intact").unwrap();
+    let source = r#"caim.run{ "touch", "ran", output = "out" }"#;
+    let (status, output) = run(script(&dir, source).current_dir(&dir.0).env("CAIM_WATCHERS", dir.path("blocked")));
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("blocked"), "{output}");
+    assert!(!dir.path("ran").exists());
+    assert_eq!(fs::read_to_string(dir.path("blocked")).unwrap(), "intact");
+}
+
+#[test]
+fn nested_run_from_a_standalone_script_yields_to_the_inner_guard() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.path("inner.lua"),
+        r#"
+        local reason, status = caim.run{ "sleep", "0.85", idle = 3, output = "child.log" }
+        assert(reason == "exit" and status == 0)
+    "#,
+    )
+    .unwrap();
+    let source = r#"
+        print(caim.run{ os.getenv("CAIM"), "script", "inner.lua", output = "log", idle = 0.5 })
+    "#;
+    let (status, output) = run(script(&dir, source).env("CAIM", env!("CARGO_BIN_EXE_caim")).current_dir(&dir.0));
+    assert_eq!((status, output.as_str()), (0, "exit\t0\n"));
 }
 
 #[test]
@@ -296,6 +467,7 @@ fn the_types_describe_the_caim_table_as_it_is() {
     let (status, types) = run(caim().args(["script", "--types"]));
     assert_eq!(status, 0);
     assert!(types.starts_with("---@meta"), "{types}");
+    assert!(types.contains("---@field on_stall? string|string[]\n"), "{types}");
     fs::write(dir.path("caim.d.lua"), &types).unwrap();
     assert_eq!(run(caim().args(["script", "--check", &dir.text("caim.d.lua")])), (0, String::new()));
     let source = "local names = {}\nfor name in pairs(caim) do names[#names + 1] = name end\ntable.sort(names)\nprint(table.concat(names, ' '))";
@@ -358,6 +530,13 @@ fn env_takes_the_argument_then_the_variable_then_the_default() {
 }
 
 #[test]
+fn abs_resolves_absolute_paths_without_touching_the_filesystem() {
+    let dir = TempDir::new();
+    let source = r#"print(caim.abs('/a/./b/../c//'), caim.abs('/../../x'), caim.abs('/a/..'))"#;
+    assert_eq!(run(&mut isolated(&dir, source)), (0, "/a/c\t/x\t/\n".into()));
+}
+
+#[test]
 fn root_is_the_project_and_abs_resolves_against_the_current_directory() {
     let project = TempDir::new();
     fs::write(project.path("caim.toml"), "name = \"case\"\n").unwrap();
@@ -405,6 +584,25 @@ fn first_is_the_first_of_several_to_exit() {
     let (status, output) = finish(child);
     assert_eq!(status, 0, "{output}");
     assert!(output.ends_with("true\tfalse\n0\n137\n"), "{output}");
+}
+
+#[test]
+fn stop_returns_false_for_a_survivor_and_true_once_reaped() {
+    let dir = TempDir::new();
+    let source = format!(
+        r#"
+        local pid = {}
+        assert(caim.line(caim.args.dir .. "/alpha.log", "^ready$", pid))
+        print(caim.stop(pid, {{ "TERM:0" }}))
+        print(caim.stop(pid, {{ "KILL:5" }}))
+        print(caim.exit(pid))
+        print(caim.stop(pid))
+        "#,
+        blocked_child(&dir, "alpha")
+    );
+    let (status, output) = run(&mut script(&dir, &source));
+    assert_eq!(status, 0, "{output}");
+    assert!(output.ends_with("false\ntrue\n137\ntrue\n"), "{output}");
 }
 
 #[test]
@@ -456,6 +654,67 @@ fn run_stops_a_command_that_stops_making_progress() {
 }
 
 #[test]
+fn run_accepts_shell_and_argv_on_stall_diagnostics() {
+    let dir = TempDir::new();
+    let source = r#"
+        local body = [[kill -0 "$CAIM_PID" && echo "$CAIM_PID:${COMMAND_ONLY-unset}" >> samples; echo diagnostic]]
+        for _, hook in ipairs({body, {"sh", "-c", body}}) do
+            print(caim.run{ "sh", "-c", "echo $$ >> pids; exec sleep 30", idle = 0.25, output = "out",
+                env = { COMMAND_ONLY = "private" }, on_stall = hook })
+        end
+        print(caim.run{ "sleep", "30", idle = 0.25, output = "out" })
+    "#;
+    let output = script(&dir, source).env_remove("COMMAND_ONLY").current_dir(&dir.0).output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(output.stdout, b"stall\t143\nstall\t143\nstall\t143\n");
+    assert_eq!(stderr.matches("diagnostic\n").count(), 2, "{stderr}");
+    let pids = fs::read_to_string(dir.path("pids")).unwrap();
+    let samples = fs::read_to_string(dir.path("samples")).unwrap();
+    assert_eq!(samples, pids.replace('\n', ":unset\n"));
+    assert_eq!(fs::read(dir.path("out")).unwrap(), b"");
+}
+
+#[test]
+fn on_stall_argv_preserves_literal_arguments_including_an_empty_string() {
+    let dir = TempDir::new();
+    let source = r#"
+        local hook = {"printf", "<%s>\n", "a b", "", "$CAIM_PID", "行\n区切り", "*"}
+        print(caim.run{ "sleep", "30", output = "out", idle = 0.25, on_stall = hook })
+    "#;
+    let (status, output) = run(script(&dir, source).current_dir(&dir.0));
+    assert_eq!(status, 0, "{output}");
+    assert!(output.contains("<a b>\n<>\n<$CAIM_PID>\n<行\n区切り>\n<*>\n"), "{output}");
+    assert!(output.ends_with("stall\t143\n"), "{output}");
+}
+
+#[test]
+fn a_missing_on_stall_executable_still_allows_the_run_to_stop() {
+    let dir = TempDir::new();
+    let source = r#"print(caim.run{ "sleep", "30", idle = 0.25, output = "out", on_stall = {"/missing/hook"} })"#;
+    let (status, output) = run(script(&dir, source).current_dir(&dir.0));
+    assert_eq!(status, 0, "{output}");
+    assert!(output.contains("[on_stall]") && output.contains("/missing/hook"), "{output}");
+    assert!(output.ends_with("stall\t143\n"), "{output}");
+}
+
+#[test]
+fn run_rejects_invalid_on_stall_commands_before_touching_output() {
+    let dir = TempDir::new();
+    fs::write(dir.path("out"), b"before").unwrap();
+    let source = r#"
+        for _, hook in ipairs({false, 42, " ", "bad\0", {}, {""}, {"sh", 1}, {cmd="foo"}, {[2]="foo"}, {"cmd", "bad\0"}}) do
+            local ok, err = pcall(caim.run, { "touch", "ran", output = "out", on_stall = hook })
+            assert(not ok and tostring(err):match("on_stall"), tostring(err))
+        end
+    "#;
+    let (status, output) = run(script(&dir, source).current_dir(&dir.0));
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read(dir.path("out")).unwrap(), b"before");
+    assert!(!dir.path("ran").exists());
+}
+
+#[test]
 fn deferred_functions_run_last_first_whatever_ends_the_script() {
     let dir = TempDir::new();
     let note =
@@ -489,6 +748,28 @@ fn a_deferred_function_cannot_wait_and_a_failing_one_does_not_stop_the_rest() {
     assert_eq!(status, 0, "{output}");
     assert!(output.contains("deferred function failed") && output.contains("cannot wait"), "{output}");
     assert!(output.contains("still ran"), "{output}");
+}
+
+#[test]
+fn a_deferred_invoke_fails_before_starting_the_task() {
+    let project = TempDir::new();
+    let tasks = r#"name = "case"
+[tasks.mark]
+run = ["touch", "ran"]
+"#;
+    fs::write(project.path("caim.toml"), tasks).unwrap();
+    let source = r#"
+        caim.defer(function() print("still ran") end)
+        caim.defer(function() caim.invoke("mark") end)
+        return 7
+    "#;
+    let (status, output) = run(script(&project, source)
+        .env("CAIM_ROOT", &project.0)
+        .env("CAIM_LOCK_DIR", project.path("locks"))
+        .current_dir(&project.0));
+    assert_eq!(status, 7, "{output}");
+    assert!(output.contains("cannot wait") && output.contains("still ran"), "{output}");
+    assert!(!project.path("ran").exists(), "{output}");
 }
 
 #[test]
@@ -727,6 +1008,29 @@ fn script_is_not_a_task_name() {
 }
 
 #[test]
+fn an_interrupted_deferred_run_returns_the_signal_and_preserves_cleanup_order() {
+    let dir = TempDir::new();
+    fifo(&dir, "started.fifo");
+    let source = r#"
+        local dir = caim.args.dir
+        caim.defer(function() print("last") end)
+        caim.defer(function()
+            print(caim.run{ "sh", "-c", "echo $$ > '" .. dir .. "/started.fifo'; exec tail -f /dev/null",
+                            output = dir .. "/cleanup.log", idle = 30 })
+        end)
+        caim.defer(function() print("first") end)
+        return 7
+    "#;
+    let child = spawn(&mut script(&dir, source));
+    let pid = fs::read_to_string(dir.path("started.fifo")).unwrap().trim().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, format!("first\ninterrupted\t{}\nlast\n", libc::SIGINT).as_bytes());
+    assert!(!alive(pid));
+}
+
+#[test]
 fn a_termination_signal_during_a_run_ends_the_script_there() {
     let dir = TempDir::new();
     fifo(&dir, "started.fifo");
@@ -740,11 +1044,15 @@ fn a_termination_signal_during_a_run_ends_the_script_there() {
         caim.run{ "sh", "-c", "echo ran > '" .. dir .. "/second'", output = dir .. "/second.log", idle = 600 }
         print("not reached")
     "#;
-    let child = spawn(&mut script(&dir, source));
+    let registry = dir.path("watchers");
+    let child = spawn(script(&dir, source).env("CAIM_WATCHERS", &registry));
     assert_eq!(fs::read_to_string(dir.path("started.fifo")).unwrap(), "started\n");
+    let registration = registry.join(child.id().to_string());
+    let registered = registration.exists();
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     let (status, output) = finish(child);
     assert_eq!(status, 128 + libc::SIGTERM, "{output}");
+    assert!(registered && !registration.exists());
     assert!(!output.contains("not reached"), "{output}");
     assert!(!dir.path("second").exists(), "the next run started after TERM: {output}");
     assert_eq!(fs::read_to_string(dir.path("cleaned")).unwrap(), "yes");

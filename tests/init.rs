@@ -52,6 +52,7 @@ fn the_commented_reference_in_an_initialized_file_is_valid() {
     assert_eq!(status, 0, "{output}\n{uncommented}");
     let (status, output) = in_project(&dir, &["--dry-run", "build", "--profile", "release"]);
     assert_eq!(status, 0, "{output}\n{uncommented}");
+    assert!(output.contains("on_stall hook: diagnose"), "{output}");
 }
 
 #[test]

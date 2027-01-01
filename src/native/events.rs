@@ -32,6 +32,15 @@ pub const TERMINATION: [i32; 4] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, li
 
 static BEFORE: Mutex<Vec<(i32, libc::sighandler_t)>> = Mutex::new(Vec::new());
 
+pub(super) fn originally_ignored(signal: i32) -> bool {
+    let before = BEFORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, handler)) = before.iter().find(|(saved, _)| *saved == signal) {
+        return *handler == libc::SIG_IGN;
+    }
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) == 0 && action.sa_sigaction == libc::SIG_IGN }
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn ignore(signal: i32) {
     let mut before = BEFORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

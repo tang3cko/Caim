@@ -56,19 +56,22 @@ fn wait_exit(pids: &[i32], guard: Option<f64>, first: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn wait_written(path: &str, guard: Option<f64>) -> Result<i32> {
+fn wait_written(clock: &mut dyn native::Clock, path: &str, guard: Option<f64>) -> Result<i32> {
     let file = File::open(path).map_err(|error| Error::io(format!("open {path}"), error))?;
     let queue = Queue::new()?;
     let _watch =
         queue.watch_file(&file, Interest::Written).map_err(|error| Error::io(format!("watch {path}"), error))?;
+    let deadline = guard.map(|seconds| clock.now() + seconds);
     loop {
         let size = file.metadata().map_err(|error| Error::io(format!("fstat {path}"), error))?.len();
         if size > 0 {
             return Ok(0);
         }
-        if queue.wait(guard)?.is_empty() {
+        let remaining = deadline.map(|end| (end - clock.now()).max(0.0));
+        if remaining == Some(0.0) {
             return Ok(timeout(&format!("{path} was still empty")));
         }
+        clock.wait(&queue, remaining)?;
     }
 }
 
@@ -83,11 +86,16 @@ pub(crate) struct LineWatch {
 
 impl LineWatch {
     pub(crate) fn new(path: &str, pattern: &str, gate: Option<&str>) -> Result<Self> {
+        let file = File::open(path).map_err(|error| Error::io(format!("open {path}"), error))?;
+        Self::from_file(path, file, pattern, gate)
+    }
+
+    pub(crate) fn from_file(path: &str, file: File, pattern: &str, gate: Option<&str>) -> Result<Self> {
         let compile =
             |text: &str| Regex::new(text).map_err(|error| Error::Usage(format!("invalid regular expression: {error}")));
         Ok(LineWatch {
             path: path.to_string(),
-            file: File::open(path).map_err(|error| Error::io(format!("open {path}"), error))?,
+            file,
             pattern: compile(pattern)?,
             gate: gate.map(compile).transpose()?,
             gated: gate.is_none(),
@@ -171,13 +179,21 @@ pub(crate) fn stop_step(text: &str) -> Result<StopStep> {
 }
 
 pub fn absolute(path: &str) -> Result<String> {
-    if path.is_empty() {
-        return Err(Error::Usage("empty path".into()));
-    }
     if path.starts_with('/') {
         return Ok(path.to_string());
     }
-    let current = std::env::current_dir().map_err(|error| Error::io("current directory", error))?;
+    resolved(path)
+}
+
+pub(crate) fn resolved(path: &str) -> Result<String> {
+    if path.is_empty() {
+        return Err(Error::Usage("empty path".into()));
+    }
+    let current = if path.starts_with('/') {
+        std::path::PathBuf::new()
+    } else {
+        std::env::current_dir().map_err(|error| Error::io("current directory", error))?
+    };
     let mut parts: Vec<String> = Vec::new();
     for part in current.to_string_lossy().split('/').chain(path.split('/')) {
         match part {
@@ -204,7 +220,7 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
         return if mode == "exit" {
             wait_exit(&[process_id(&args[1])?], guard, false)
         } else {
-            wait_written(&args[1], guard)
+            wait_written(&mut native::Monotonic, &args[1], guard)
         };
     }
     if !MODES.contains(&mode) {
@@ -242,6 +258,13 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
             "--declared" if watching => plan.declarations = absolute(&next()?)?,
             "--output" if mode == "run" => launch.output = absolute(&next()?)?,
             "--outcome" if mode == "run" => launch.outcome = absolute(&next()?)?,
+            "--on-stall" if mode == "run" => {
+                let command = next()?;
+                if command.trim().is_empty() || launch.on_stall.is_some() {
+                    return Err(Error::Usage("--on-stall takes one nonempty shell command".into()));
+                }
+                launch.on_stall = Some(native::StallHook::shell(command));
+            }
             "--group" if mode == "stop" => group = Some(process_group(&next()?)?),
             "--step" if stopping => steps.push(stop_step(&next()?)?),
             "--ready" if watching => ready = next()?,
@@ -318,6 +341,45 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_that_leave_the_file_empty_do_not_extend_the_guard() {
+        struct Clock {
+            now: f64,
+            waits: Vec<Option<f64>>,
+        }
+        impl native::Clock for Clock {
+            fn now(&mut self) -> f64 {
+                self.now
+            }
+
+            fn wait(&mut self, _: &Queue, timeout: Option<f64>) -> Result<Vec<native::Event>> {
+                self.waits.push(timeout);
+                if self.waits.len() == 1 {
+                    self.now = 3.0;
+                    return Ok(vec![native::Event::Changed(native::Token(1))]);
+                }
+                self.now = 5.0;
+                Ok(Vec::new())
+            }
+        }
+        let path = std::env::temp_dir().join(format!("caim-written-{}", std::process::id()));
+        File::create_new(&path).unwrap();
+        let mut clock = Clock { now: 0.0, waits: Vec::new() };
+        let result = wait_written(&mut clock, path.to_str().unwrap(), Some(5.0));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), STALLED);
+        assert_eq!(clock.waits, [Some(5.0), Some(2.0)]);
+    }
+
+    #[test]
+    fn stop_steps_validate_signal_and_grace_independently() {
+        for text in ["BOGUS:1", "TERM", "TERM:", "TERM:-1", "TERM:NaN", "TERM:inf", "TERM:2147483648"] {
+            assert!(stop_step(text).is_err(), "{text}");
+        }
+        let step = stop_step("TERM:0").unwrap();
+        assert_eq!((step.signal, step.grace), (libc::SIGTERM, 0.0));
+    }
 
     #[test]
     fn a_process_group_to_stop_is_two_or_more() {

@@ -254,6 +254,15 @@ struct Intent {
     file: Option<File>,
 }
 
+impl Intent {
+    fn wait_exclusively(&mut self) -> Result<()> {
+        let path = self.path.with_file_name(format!(".exclusive.{}", std::process::id()));
+        fs::rename(&self.path, &path).map_err(|error| Error::io(format!("publish {}", path.display()), error))?;
+        self.path = path;
+        Ok(())
+    }
+}
+
 impl Drop for Intent {
     fn drop(&mut self) {
         if self.file.is_some() {
@@ -275,15 +284,19 @@ pub struct Held {
     bell: PathBuf,
 }
 
+fn ring(path: &Path) {
+    if let Ok(bell) = open(path) {
+        let _ = bell.set_modified(std::time::SystemTime::now());
+    }
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         if let Some((path, _)) = self.record.take() {
             let _ = fs::remove_file(path);
         }
         self.locks.clear();
-        if let Ok(bell) = open(&self.bell) {
-            let _ = bell.set_modified(std::time::SystemTime::now());
-        }
+        ring(&self.bell);
     }
 }
 
@@ -310,13 +323,23 @@ impl Group {
         Ok(Intent { path, file: Some(file) })
     }
 
-    fn intents(&self) -> Vec<i32> {
-        let Ok(entries) = fs::read_dir(self.directory.join("holders")) else { return Vec::new() };
+    fn ready(&self, queue: Option<&Queue>) -> Result<bool> {
+        if queue.is_none() && self.concurrency.mode == Mode::Exclusive {
+            return Ok(true);
+        }
+        let path = self.directory.join("holders");
+        let list_error = |error| Error::io(format!("list {}", path.display()), error);
+        let entries = fs::read_dir(&path).map_err(list_error)?;
         let own = std::process::id() as i32;
-        let mut found = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(list_error)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(pid) = name.strip_prefix('.').and_then(|pid| pid.parse::<i32>().ok()) else { continue };
+            let Some(name) = name.strip_prefix('.') else { continue };
+            let exclusive = name.strip_prefix("exclusive.");
+            if exclusive.is_none() && queue.is_none() {
+                continue;
+            }
+            let Ok(pid) = exclusive.unwrap_or(name).parse::<i32>() else { continue };
             if pid <= 0 || pid == own {
                 continue;
             }
@@ -325,9 +348,26 @@ impl Group {
                 let _ = fs::remove_file(entry.path());
                 continue;
             }
-            found.push(pid);
+            if exclusive.is_some() {
+                let file = match File::open(entry.path()) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(Error::io(format!("open {}", entry.path().display()), error)),
+                };
+                if try_lock(&file, Lock::Shared)? {
+                    continue;
+                }
+            }
+            if let Some(queue) = queue
+                && !queue.process(pid)?
+            {
+                continue;
+            }
+            if exclusive.is_some() && self.concurrency.mode == Mode::Shared {
+                return Ok(false);
+            }
         }
-        found
+        Ok(true)
     }
 
     fn take(&self, intent: &mut Intent, task: &str, checkout: &Path) -> Result<Option<Held>> {
@@ -354,8 +394,19 @@ impl Group {
                             break;
                         }
                     }
-                    let Some(slot) = slot else { return Ok(None) };
-                    locks.push(slot);
+                    if let Some(slot) = slot {
+                        locks.push(slot);
+                    } else {
+                        locks.clear();
+                    }
+                }
+                if !self.ready(None)? {
+                    drop(locks);
+                    ring(&self.directory.join("bell"));
+                    return Ok(None);
+                }
+                if locks.is_empty() {
+                    return Ok(None);
                 }
             }
         }
@@ -436,7 +487,9 @@ pub fn acquire(
     for group in &groups {
         group.prepare()?;
         let mut intent = group.intend()?;
-        if let Some(held) = group.take(&mut intent, task, &checkout)? {
+        if group.ready(None)?
+            && let Some(held) = group.take(&mut intent, task, &checkout)?
+        {
             taken.push(held);
             continue;
         }
@@ -465,6 +518,9 @@ fn wait(
     checkout: &Path,
     waiting: &mut dyn FnMut(&Concurrency, &[Holder]),
 ) -> Result<Held> {
+    if group.concurrency.mode == Mode::Exclusive {
+        intent.wait_exclusively()?;
+    }
     let mut told = false;
     loop {
         let queue = Queue::new()?;
@@ -478,10 +534,12 @@ fn wait(
             .watch(&group.directory.join("holders"), true, Interest::Written)
             .map_err(|error| Error::io("open the holders of a concurrency group", error))?;
         let holders = group.holders();
-        for pid in holders.iter().map(|holder| holder.pid).chain(group.intents()) {
-            queue.process(pid)?;
+        for holder in &holders {
+            queue.process(holder.pid)?;
         }
-        if let Some(held) = group.take(intent, task, checkout)? {
+        if group.ready(Some(&queue))?
+            && let Some(held) = group.take(intent, task, checkout)?
+        {
             return Ok(held);
         }
         if !told {
@@ -489,5 +547,39 @@ fn wait(
             told = true;
         }
         queue.wait(None)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_writer_published_between_the_first_check_and_the_gate_gets_the_gate_and_a_wakeup() {
+        let directory = std::env::temp_dir().join(format!("caim-gate-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let mut concurrency = Concurrency::named("g");
+        concurrency.mode = Mode::Shared;
+        let group = Group::new(&concurrency, "case", &directory, &directory);
+        group.prepare().unwrap();
+        let mut reader = group.intend().unwrap();
+        assert!(group.ready(None).unwrap());
+
+        let pid = unsafe { libc::getppid() };
+        let writer = open(&group.directory.join(format!("holders/.exclusive.{pid}"))).unwrap();
+        writer.try_lock().unwrap();
+        let queue = Queue::new().unwrap();
+        let bell = open(&group.directory.join("bell")).unwrap();
+        let _watch = queue.watch_file(&bell, Interest::Touched).unwrap();
+        assert!(group.take(&mut reader, "reader", &directory).unwrap().is_none());
+        assert!(!queue.wait(Some(5.0)).unwrap().is_empty());
+        let gate = open(&group.directory.join("gate")).unwrap();
+        gate.try_lock().unwrap();
+        drop(gate);
+
+        drop(writer);
+        assert!(group.ready(None).unwrap());
+        assert!(group.take(&mut reader, "reader", &directory).unwrap().is_some());
+        fs::remove_dir_all(directory).unwrap();
     }
 }

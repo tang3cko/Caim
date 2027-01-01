@@ -26,6 +26,18 @@ fn exit_and_first_exit() {
 }
 
 #[test]
+fn a_zero_guard_checks_the_current_file_before_expiring() {
+    let dir = TempDir::new();
+    let path = dir.text("log");
+    fs::write(&path, "").unwrap();
+    let (status, output) = run(caim().args(["written", &path, "0"]));
+    assert_eq!(status, 124, "{output}");
+    assert!(output.contains("still empty"), "{output}");
+    fs::write(&path, "ready").unwrap();
+    assert_eq!(run(caim().args(["written", &path, "0"])), (0, String::new()));
+}
+
+#[test]
 fn written_and_lines() {
     let dir = TempDir::new();
     let log = dir.path("log");
@@ -67,6 +79,22 @@ fn written_and_lines() {
     assert!(output.contains(&format!("exit {}", producer.pid())));
     let args = ["line", "--pid", &producer.pid_text(), "--after", &dir.text("log"), "^wanted$", "^gate and wanted$"];
     assert_eq!(run(caim().args(args)).0, 0);
+}
+
+#[test]
+fn a_split_gate_and_partial_match_respect_exit_and_guard_order() {
+    let dir = TempDir::new();
+    let path = dir.text("lines");
+    fs::write(&path, format!("{}\nGATE\nREADY", "x".repeat(65533))).unwrap();
+    let mut producer = Waiting::start();
+    let pid = producer.pid_text();
+    let args = ["line", "--after", &path, "^GATE$", "^READY$", "--pid", &pid, "--guard", "0"];
+    assert_eq!(run(caim().args(args)).0, 124);
+    producer.stop();
+    assert_eq!(producer.reap(), 0);
+    assert_eq!(run(caim().args(args)), (1, format!("exit {pid}\n")));
+    append(&dir.path("lines"), b"\n");
+    assert_eq!(run(caim().args(args)), (0, "match 0\n".into()));
 }
 
 #[test]
@@ -198,6 +226,18 @@ fn stop_steps() {
 }
 
 #[test]
+fn stop_reports_a_process_that_outlives_its_last_step() {
+    let mut ignores = Waiting::shell("trap '' TERM; echo trapped; read -r stop", true);
+    assert_eq!(stdout_line(ignores.child.stdout.as_mut().unwrap()), "trapped\n");
+    let (status, output) = run(caim().args(["stop", "--pid", &ignores.pid_text(), "--step", "TERM:0"]));
+    assert_eq!(status, 124, "{output}");
+    assert!(output.contains("outlived TERM") && output.contains(&ignores.pid_text()), "{output}");
+    assert!(alive(ignores.pid()));
+    ignores.stop();
+    assert_eq!(ignores.reap(), 0);
+}
+
+#[test]
 fn stop_counts_a_zombie_as_gone() {
     let mut zombie = Waiting::shell("IFS= read -r stop", true);
     zombie.stop();
@@ -206,6 +246,30 @@ fn stop_counts_a_zombie_as_gone() {
     assert_eq!(status, 0, "{output}");
     assert!(!output.contains("[stop]"), "{output}");
     assert_eq!(zombie.reap(), 0);
+}
+
+#[test]
+fn guards_allow_zero_but_idle_must_be_positive() {
+    let dir = TempDir::new();
+    let path = dir.text("ready");
+    fs::write(&path, "ready\n").unwrap();
+    let mut values = vec!["-1", "NaN", "inf", "2147483648", "wrong", ""];
+    for seconds in &values {
+        for args in [vec!["written", &path, seconds], vec!["line", "--match", &path, "ready", "--guard", seconds]] {
+            let (status, output) = run(caim().args(&args));
+            assert_eq!(status, 64, "{args:?} {output}");
+            assert!(output.contains("invalid seconds"), "{output}");
+        }
+    }
+    for seconds in ["0", "0.001", "2147483647"] {
+        assert_eq!(run(caim().args(["written", &path, seconds])).0, 0);
+    }
+    values.push("0");
+    for seconds in values {
+        let (status, output) = run(caim().args(["activity", "--pid", "1", "--log", &path, "--idle", seconds]));
+        assert_eq!(status, 64, "{seconds} {output}");
+        assert!(output.contains("invalid seconds"), "{output}");
+    }
 }
 
 #[test]
@@ -224,6 +288,14 @@ fn cli_usage() {
         vec!["first-exit", "--pid", "1", "--pid", "1"],
         vec!["line"],
         vec!["exit", "0"],
+        vec!["exit", "2147483648"],
+        vec!["exit", "-1"],
+        vec!["exit", "bad"],
+        vec!["written"],
+        vec!["written", &result, "1", "2"],
+        vec!["line", "--after", &result, "^start$"],
+        vec!["line", "--match", &result, "ok", "--pid"],
+        vec!["run", "--output", ""],
         vec!["written", &result, "nan"],
         vec!["run", "--idle", "180", "--output", &log],
         vec!["line", "--match", &result, "("],
@@ -233,6 +305,75 @@ fn cli_usage() {
         assert_eq!(status, 64, "{case:?}: {output}");
         assert!(output.starts_with(&format!("caim {}: ", case[0])), "{case:?}: {output}");
     }
+}
+
+#[test]
+fn run_does_not_start_without_a_writable_outcome() {
+    let dir = TempDir::new();
+    let (status, output) = run(caim().current_dir(&dir.0).args([
+        "run",
+        "--idle",
+        "5",
+        "--output",
+        "out",
+        "--outcome",
+        "missing/result",
+        "--step",
+        "TERM:1",
+        "--",
+        "touch",
+        "ran",
+    ]));
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("missing/result"), "{output}");
+    assert!(!dir.path("ran").exists());
+}
+
+#[test]
+fn run_reports_an_outcome_lost_after_start() {
+    let dir = TempDir::new();
+    fs::create_dir(dir.path("results")).unwrap();
+    let (status, output) = run(caim().current_dir(&dir.0).args([
+        "run",
+        "--idle",
+        "5",
+        "--output",
+        "out",
+        "--outcome",
+        "results/log",
+        "--step",
+        "TERM:1",
+        "--",
+        "mv",
+        "results",
+        "moved",
+    ]));
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("results/log"), "{output}");
+    assert!(dir.path("moved/log").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_reports_a_full_device_when_writing_the_outcome() {
+    let dir = TempDir::new();
+    let (status, output) = run(caim().current_dir(&dir.0).args([
+        "run",
+        "--idle",
+        "5",
+        "--output",
+        "out",
+        "--outcome",
+        "/dev/full",
+        "--step",
+        "TERM:1",
+        "--",
+        "touch",
+        "ran",
+    ]));
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("/dev/full") && output.contains(&format!("os error {}", libc::ENOSPC)), "{output}");
+    assert!(dir.path("ran").exists());
 }
 
 #[test]
@@ -312,6 +453,167 @@ fn run_empties_the_outcome_when_it_begins() {
     assert_eq!(status, 0, "{output}");
     assert_eq!(fs::read_to_string(dir.path("out.log")).unwrap(), "empty\n");
     assert_eq!(fs::read_to_string(dir.path("outcome")).unwrap(), "exit 0\n");
+}
+
+#[test]
+fn run_reaps_the_child_and_unregisters_on_interrupt_or_watch_failure() {
+    for signal in [Some(libc::SIGTERM), Some(libc::SIGINT), Some(libc::SIGHUP), Some(libc::SIGQUIT), None] {
+        let dir = TempDir::new();
+        fs::write(dir.path("ready"), "").unwrap();
+        let ready = if signal.is_some() { "ready" } else { "missing/ready" };
+        let mut watcher = spawn(caim().current_dir(&dir.0).args([
+            "run",
+            "--idle",
+            "30",
+            "--output",
+            "out",
+            "--outcome",
+            "outcome",
+            "--register",
+            "registry",
+            "--ready",
+            ready,
+            "--step",
+            "TERM:5",
+            "--",
+            "tail",
+            "-f",
+            "/dev/null",
+        ]));
+        let pid = stdout_line(watcher.stdout.as_mut().unwrap());
+        let child = pid.trim().strip_prefix("[run] pid ").unwrap().parse().unwrap();
+        let registration = dir.path(&format!("registry/{}", watcher.id()));
+        let (expected, reason) = if let Some(signal) = signal {
+            written(&dir.path("ready"));
+            assert!(registration.exists());
+            assert_eq!(unsafe { libc::kill(watcher.id() as i32, signal) }, 0);
+            (128 + signal, format!("interrupted {signal}"))
+        } else {
+            (125, "unavailable".to_string())
+        };
+        let (status, output) = finish(watcher);
+        assert_eq!(status, expected, "{reason} {output}");
+        assert!(!alive(child), "{reason} left pid {child}");
+        assert!(!registration.exists(), "{reason} left a registration");
+        assert_eq!(fs::read_to_string(dir.path("outcome")).unwrap(), format!("{reason} status=143\n"));
+        if signal.is_none() {
+            assert!(output.contains("missing/ready"), "{output}");
+        }
+    }
+}
+
+#[test]
+fn nested_run_reports_a_missing_temporary_directory_before_launch() {
+    let dir = TempDir::new();
+    let invoke = |extra: &[&str]| {
+        run(caim()
+            .current_dir(&dir.0)
+            .env("TMPDIR", dir.path("missing"))
+            .env("CAIM_WATCHERS", dir.path("parent"))
+            .args(["run", "--idle", "3", "--output", "out", "--outcome", "result", "--step", "TERM:2"])
+            .args(extra)
+            .args(["--", "touch", "ran"]))
+    };
+    let (status, output) = invoke(&[]);
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("temporary directory"), "{output}");
+    assert!(!dir.path("parent").exists() && !dir.path("ran").exists());
+    assert_eq!(fs::read_to_string(dir.path("result")).unwrap(), "unavailable status=125\n");
+    let (status, output) = invoke(&["--defer", &dir.text("children")]);
+    assert_eq!(status, 0, "{output}");
+    assert!(dir.path("ran").exists());
+    assert_eq!(fs::read_to_string(dir.path("result")).unwrap(), "exit 0\n");
+    assert_eq!(fs::read_dir(dir.path("parent")).unwrap().count(), 0);
+}
+
+#[test]
+fn nested_run_respects_explicit_registration_and_defer_directories() {
+    let dir = TempDir::new();
+    fs::create_dir(dir.path("children")).unwrap();
+    fs::write(dir.path("children/keep"), "existing").unwrap();
+    fs::write(dir.path("started"), "").unwrap();
+    fs::write(dir.path("gate"), "").unwrap();
+    let child = spawn(
+        caim()
+            .current_dir(&dir.0)
+            .env("CAIM", env!("CARGO_BIN_EXE_caim"))
+            .env("CAIM_WATCHERS", dir.path("inherited"))
+            .args([
+                "run",
+                "--idle",
+                "3",
+                "--output",
+                "out",
+                "--outcome",
+                "result",
+                "--register",
+                "parent",
+                "--defer",
+                "children",
+                "--step",
+                "TERM:2",
+                "--",
+                "sh",
+                "-c",
+                r#"echo "$CAIM_WATCHERS" > started; exec "$CAIM" written gate 5"#,
+            ]),
+    );
+    let (ready, _) = run(caim().args(["written", &dir.text("started"), "5"]));
+    let registration = dir.path(&format!("parent/{}", child.id()));
+    let registered = registration.exists();
+    append(&dir.path("gate"), b"go");
+    let (status, output) = finish(child);
+    assert_eq!((ready, status), (0, 0), "{output}");
+    assert!(registered && !registration.exists());
+    assert!(!dir.path("inherited").exists());
+    assert_eq!(fs::read_to_string(dir.path("started")).unwrap().trim(), dir.text("children"));
+    assert_eq!(fs::read_to_string(dir.path("children/keep")).unwrap(), "existing");
+}
+
+#[test]
+fn nested_runs_in_one_parent_do_not_mask_each_others_stalls() {
+    let dir = TempDir::new();
+    fs::write(dir.path("started"), "").unwrap();
+    fs::write(dir.path("gate"), "").unwrap();
+    let launch = |name: &str, idle: &str, body: &str| {
+        spawn(
+            caim()
+                .current_dir(&dir.0)
+                .env("CAIM", env!("CARGO_BIN_EXE_caim"))
+                .env("CAIM_WATCHERS", dir.path("parent"))
+                .args([
+                    "run",
+                    "--idle",
+                    idle,
+                    "--output",
+                    &format!("{name}.log"),
+                    "--outcome",
+                    name,
+                    "--step",
+                    "TERM:2",
+                    "--",
+                    "sh",
+                    "-c",
+                    body,
+                ]),
+        )
+    };
+    let first = launch("first", "10", r#"echo "$CAIM_WATCHERS" > started; exec "$CAIM" written gate 8"#);
+    let (ready, _) = run(caim().args(["written", &dir.text("started"), "5"]));
+    let second = launch("second", "0.45", r#"echo "$CAIM_WATCHERS" > sibling; exec sleep 4"#);
+    let (status, output) = finish(second);
+    let left = dir.path(&format!("parent/{}", first.id())).exists();
+    append(&dir.path("gate"), b"go");
+    let (other, log) = finish(first);
+    assert_eq!((ready, status, other), (0, 124, 0), "{output}{log}");
+    assert!(left);
+    assert_eq!(fs::read_dir(dir.path("parent")).unwrap().count(), 0);
+    let path = |name| fs::read_to_string(dir.path(name)).unwrap().trim().to_string();
+    let (one, two) = (path("started"), path("sibling"));
+    assert_ne!(one, two);
+    assert!(!std::path::Path::new(&one).exists() && !std::path::Path::new(&two).exists());
+    assert_eq!(path("first"), "exit 0");
+    assert_eq!(path("second"), "stall status=143");
 }
 
 #[test]

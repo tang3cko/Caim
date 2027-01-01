@@ -100,8 +100,10 @@ impl Queue {
 
     pub fn termination(&self) -> Result<()> {
         for signal in TERMINATION {
-            ignore(signal);
-            self.signal(signal)?;
+            if !super::events::originally_ignored(signal) {
+                ignore(signal);
+                self.signal(signal)?;
+            }
         }
         Ok(())
     }
@@ -266,7 +268,9 @@ pub fn start(plan: &RunPlan, program: &str, output: Option<RawFd>, environment: 
                     );
                 }
             }
-            libc::posix_spawn_file_actions_adddup2(&mut files, 1, 2);
+            if !plan.inherit_stderr {
+                libc::posix_spawn_file_actions_adddup2(&mut files, 1, 2);
+            }
         }
         if let Some(directory) = &directory {
             posix_spawn_file_actions_addchdir_np(&mut files, directory.as_ptr());
