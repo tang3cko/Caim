@@ -139,6 +139,8 @@ on_busy = "refuse"                # "wait" (the default) or "refuse": exit 75 at
 
 `project` is every checkout whose `caim.toml` gives the same name, worktrees included; `checkout` is one directory; `machine` is every project of the user. A `limit` is the group's: the tasks of a `caim.toml` that hold one group in one scope as shared give the same `limit`, or none, and a `caim.toml` where they differ is invalid. An exclusive holder of the same group takes no limit. A waiting run says who holds the group and waits for its release, never for a time. A run passes its groups to the tasks it requires and to a caim its command starts, so neither waits on it. The locks are flock(2)ed files under `~/Library/Caches/caim/locks` on macOS and `$XDG_CACHE_HOME/caim/locks` elsewhere (`CAIM_LOCK_DIR` overrides it); the kernel frees them when a holder dies.
 
+Once an exclusive run is waiting, new shared runs wait too, even when a shared slot is free. A shared run with `on_busy = "refuse"` exits with 75 instead. Existing holders can finish. Caim gives exclusive waiters priority and makes no guarantee about their order.
+
 ### Environment
 
 | Variable | Seen by | Holds |
@@ -160,7 +162,7 @@ A task that ran exits with its command's status, 128 plus the signal when a sign
 |---|---|
 | 64 | the arguments did not match the declaration |
 | 73 | `init` found a `caim.toml` already there, or could not write one |
-| 75 | a concurrency group with `on_busy = "refuse"` was held |
+| 75 | a group with `on_busy = "refuse"` was busy or an exclusive waiter had priority |
 | 78 | `caim.toml`, a task's `dir` or `CAIM_STALL_SECONDS` is invalid |
 | 124 | the run stalled and was stopped |
 | 125 | caim itself failed |
