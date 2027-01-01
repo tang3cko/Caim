@@ -1091,21 +1091,24 @@ fn prefixed(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = io::BufReader::new(pipe);
-        let mut line = Vec::new();
+        let mut line = prefix.into_bytes();
+        let start = line.len();
         loop {
-            line.clear();
+            line.truncate(start);
             match io::BufRead::read_until(&mut reader, b'\n', &mut line) {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             }
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim_end_matches('\n');
-            let shown = if text.starts_with(&prefix) { format!("{text}\n") } else { format!("{prefix}{text}\n") };
+            if !line.ends_with(b"\n") {
+                line.push(b'\n');
+            }
+            let (prefix, bytes) = line.split_at(start);
+            let shown = if bytes.starts_with(prefix) { bytes } else { &line };
             if let Some(held) = &held {
-                held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(shown.as_bytes());
+                held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(shown);
                 continue;
             }
-            let _ = (&output).write_all(shown.as_bytes());
+            let _ = (&output).write_all(shown);
         }
     })
 }
