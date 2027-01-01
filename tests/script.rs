@@ -56,6 +56,52 @@ fn the_exit_status_of_a_process() {
 }
 
 #[test]
+fn child_environment_overrides_are_local_to_each_spawn_or_run() {
+    let dir = TempDir::new();
+    let source = r#"
+        local path = caim.args.dir .. "/log"
+        local show = 'printf "%s" "$CASE_VALUE"'
+        local pid = caim.spawn{ "sh", "-c", show, output=path, env={ CASE_VALUE="first value" } }
+        print(caim.exit(pid))
+        print(io.open(path):read("a"))
+        print(caim.run{ "sh", "-c", show, output=path, env={ CASE_VALUE="second value" } })
+        print(io.open(path):read("a"))
+        print(caim.run{ "sh", "-c", show, output=path })
+        print(io.open(path):read("a"))
+    "#;
+    let (status, output) = run(script(&dir, source).env("CASE_VALUE", "original"));
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(output, "0\nfirst value\nexit\t0\nsecond value\nexit\t0\noriginal\n");
+}
+
+#[test]
+fn invalid_commands_and_output_paths_fail_before_running() {
+    let dir = TempDir::new();
+    for operation in ["spawn", "run"] {
+        let source = format!(
+            r#"
+            local start = caim.{operation}
+            local ok, message = pcall(start, {{}})
+            assert(not ok and tostring(message):find("needs a command"), tostring(message))
+            ok, message = pcall(start, {{ "touch", caim.args.dir .. "/ran", output=caim.args.dir .. "/missing/log" }})
+            assert(not ok and tostring(message):find("missing/log"), tostring(message))
+            "#
+        );
+        assert_eq!(run(&mut script(&dir, &source)), (0, String::new()));
+        assert!(!dir.path("ran").exists());
+    }
+}
+
+#[test]
+fn a_bad_line_pattern_fails_even_before_the_file_exists() {
+    let dir = TempDir::new();
+    let source = r#"caim.line(caim.args.dir .. "/missing/log", "(")"#;
+    let (status, output) = run(&mut script(&dir, source));
+    assert_eq!(status, 64, "{output}");
+    assert!(output.contains("invalid regular expression"), "{output}");
+}
+
+#[test]
 fn a_line_that_never_comes_ends_with_its_process() {
     let dir = TempDir::new();
     let source = r#"
