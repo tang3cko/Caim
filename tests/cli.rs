@@ -85,13 +85,17 @@ fn the_readme_documents_every_command() {
 #[test]
 fn version_needs_no_project() {
     let dir = TempDir::new();
-    let expected = format!("caim {}\n", env!("CARGO_PKG_VERSION"));
+    let version = option_env!("CAIM_VERSION").unwrap_or("0.0.0");
+    let expected = format!("caim {version}\n");
     for word in ["version", "--version", "-V"] {
         let (status, stdout, stderr) = outside(&dir, &[word]);
         assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, expected.as_str(), ""), "{word}");
     }
     let (status, _, stderr) = outside(&dir, &["version", "extra"]);
     assert_eq!(status, 64, "{stderr}");
+
+    let (status, stdout, stderr) = split(caim().env("CAIM_VERSION", "runtime").arg("--version").current_dir(&dir.0));
+    assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, expected.as_str(), ""));
 
     fs::write(dir.path("caim.toml"), "name = \"x\"\n").unwrap();
     let (status, stdout, stderr) = outside(&dir, &["version"]);

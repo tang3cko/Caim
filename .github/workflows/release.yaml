@@ -25,12 +25,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Match the tag to Cargo.toml and main
+      - name: Read the version from a tag on main
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,11 +33,13 @@ jobs:
           TAG: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          [[ "$TAG" == "v$version" ]] || { echo "the tag $TAG does not match Cargo.toml's version $version"; exit 1; }
+          number='(0|[1-9][0-9]*)'
+          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          pattern="^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
+          [[ "$TAG" =~ $pattern ]] || { echo "invalid release tag: $TAG"; exit 1; }
           status=$(gh api "repos/$REPOSITORY/compare/$COMMIT...main" --jq .status)
           [[ "$status" == ahead || "$status" == identical ]] || { echo "$TAG is not on main ($status)"; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.platform }})
@@ -90,9 +87,12 @@ jobs:
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
+          CAIM_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           rustup target add "$TARGET"
           cargo build --locked --release --target "$TARGET"
+          reported=$("target/$TARGET/release/caim" --version)
+          [[ "$reported" == "caim $CAIM_VERSION" ]] || { echo "unexpected version: $reported"; exit 1; }
 
       - name: Package
         env:
@@ -158,4 +158,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.plan.outputs.version }}
-        run: gh release create "v$VERSION" dist/* --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+        run: |
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then prerelease=true; fi
+          gh release create "v$VERSION" dist/* --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" --prerelease="$prerelease"
