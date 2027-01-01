@@ -503,6 +503,30 @@ fn run_reaps_the_child_and_unregisters_on_interrupt_or_watch_failure() {
 }
 
 #[test]
+fn nested_run_reports_a_missing_temporary_directory_before_launch() {
+    let dir = TempDir::new();
+    let invoke = |extra: &[&str]| {
+        run(caim()
+            .current_dir(&dir.0)
+            .env("TMPDIR", dir.path("missing"))
+            .env("CAIM_WATCHERS", dir.path("parent"))
+            .args(["run", "--idle", "3", "--output", "out", "--outcome", "result", "--step", "TERM:2"])
+            .args(extra)
+            .args(["--", "touch", "ran"]))
+    };
+    let (status, output) = invoke(&[]);
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("temporary directory"), "{output}");
+    assert!(!dir.path("parent").exists() && !dir.path("ran").exists());
+    assert_eq!(fs::read_to_string(dir.path("result")).unwrap(), "unavailable status=125\n");
+    let (status, output) = invoke(&["--defer", &dir.text("children")]);
+    assert_eq!(status, 0, "{output}");
+    assert!(dir.path("ran").exists());
+    assert_eq!(fs::read_to_string(dir.path("result")).unwrap(), "exit 0\n");
+    assert_eq!(fs::read_dir(dir.path("parent")).unwrap().count(), 0);
+}
+
+#[test]
 fn nested_run_respects_explicit_registration_and_defer_directories() {
     let dir = TempDir::new();
     fs::create_dir(dir.path("children")).unwrap();

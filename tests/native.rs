@@ -314,12 +314,16 @@ mod clocked {
 
     impl Run {
         fn start(idle: f64, plan: WatchPlan) -> Run {
+            Self::with_watchers(idle, plan, String::new())
+        }
+
+        fn with_watchers(idle: f64, plan: WatchPlan, watchers: String) -> Run {
             let (waiting_tx, waiting) = channel();
             let (steps, steps_rx) = channel();
             let watch = std::thread::spawn(move || {
                 let mut clock = TestClock { now: 0.0, waiting: waiting_tx, steps: steps_rx };
                 let queue = Queue::new().unwrap();
-                watch_on(&mut clock, &queue, Some(idle), &plan, "", "").unwrap()
+                watch_on(&mut clock, &queue, Some(idle), &plan, "", &watchers).unwrap()
             });
             Run { waiting, steps, watch }
         }
@@ -340,6 +344,46 @@ mod clocked {
 
     fn logs(paths: &[String]) -> WatchPlan {
         WatchPlan { logs: paths.to_vec(), ..WatchPlan::default() }
+    }
+
+    #[test]
+    fn a_nested_run_returns_a_full_idle_interval_to_the_parent() {
+        let dir = TempDir::new();
+        let child = Waiting::start();
+        let marker = dir.path(&format!("watchers/{}", child.pid()));
+        fs::create_dir(dir.path("watchers")).unwrap();
+        fs::write(&marker, "").unwrap();
+        let run = Run::with_watchers(10.0, WatchPlan::default(), dir.text("watchers"));
+        for _ in 0..3 {
+            assert_eq!(run.waits(), Some(Some(10.0)));
+            run.step(Step::Advance(10.0));
+        }
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(9.0));
+        assert_eq!(run.waits(), Some(Some(1.0)));
+        fs::remove_file(marker).unwrap();
+        run.step(Step::Deliver);
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(9.0));
+        assert_eq!(run.waits(), Some(Some(1.0)));
+        run.step(Step::Advance(1.0));
+        assert_eq!(run.ended(), Watched::Stalled);
+    }
+
+    #[test]
+    fn a_nested_run_leaving_a_stale_registration_cannot_disable_the_parent_guard() {
+        let dir = TempDir::new();
+        let mut child = Waiting::start();
+        fs::create_dir(dir.path("watchers")).unwrap();
+        fs::write(dir.path(&format!("watchers/{}", child.pid())), "").unwrap();
+        let run = Run::with_watchers(10.0, WatchPlan::default(), dir.text("watchers"));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.waits(), Some(Some(10.0)));
+        child.stop();
+        assert_eq!(child.reap(), 0);
+        run.step(Step::Advance(10.0));
+        assert_eq!(run.ended(), Watched::Stalled);
     }
 
     #[test]
