@@ -353,6 +353,29 @@ fn run_reports_an_outcome_lost_after_start() {
     assert!(dir.path("moved/log").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn run_reports_a_full_device_when_writing_the_outcome() {
+    let dir = TempDir::new();
+    let (status, output) = run(caim().current_dir(&dir.0).args([
+        "run",
+        "--idle",
+        "5",
+        "--output",
+        "out",
+        "--outcome",
+        "/dev/full",
+        "--step",
+        "TERM:1",
+        "--",
+        "touch",
+        "ran",
+    ]));
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("/dev/full") && output.contains(&format!("os error {}", libc::ENOSPC)), "{output}");
+    assert!(dir.path("ran").exists());
+}
+
 #[test]
 fn run_records_the_exit() {
     let dir = TempDir::new();

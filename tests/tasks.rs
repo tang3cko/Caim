@@ -881,6 +881,34 @@ fn dry_run_shows_the_plan_and_runs_nothing() {
 }
 
 #[test]
+fn dry_run_displays_argument_values_and_only_the_names_of_environment_entries() {
+    let project = Project::new();
+    project.task(
+        "check",
+        "build",
+        "env = { BUILD_ENV = 'declared-sentinel' }\n[[args]]\nname = 'tag'\nhelp = 'the tag'",
+        r#"test "$BUILD_ENV" = declared-sentinel && test "$EXTRA_ENV" = inherited-sentinel && test -n "$CAIM_ARG_TAG""#,
+    );
+    let argument = "--tag=example\nsecond line";
+    for dry in [true, false] {
+        let mut command = project.x(&[]);
+        if dry {
+            command.arg("--dry-run");
+        }
+        let (status, stdout, stderr) = split(command.args(["build", argument]).env("EXTRA_ENV", "inherited-sentinel"));
+        assert_eq!(status, 0, "{stdout}{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        assert!(!stdout.contains("sentinel") && !stdout.contains("EXTRA_ENV"), "{stdout}");
+        if dry {
+            assert!(stdout.contains("  args: CAIM_ARG_TAG=\"example\\nsecond line\"\n"), "{stdout}");
+            assert!(stdout.contains("  env: BUILD_ENV\n"), "{stdout}");
+        } else {
+            assert_eq!(stdout, "[build] exit=0\n");
+        }
+    }
+}
+
+#[test]
 fn parallel_requirements_run_at_once_and_their_own_requirements_once() {
     let project = Project::new();
     let scratch = TempDir::new();
@@ -1287,7 +1315,12 @@ fn the_shared_holders_of_one_group_agree_on_its_limit() {
 fn a_busy_group_refuses_a_run_that_asks_to_be_refused() {
     let project = Project::new();
     let scratch = TempDir::new();
-    project.task("check", "first", "description = \"t\"\nconcurrency = \"editor\"\n", HOLDS);
+    project.task(
+        "check",
+        "first",
+        "concurrency = 'editor'\nenv = { MARKER = 'env-sentinel' }\n[[args]]\nname = 'tag'\nhelp = 'the tag'",
+        HOLDS,
+    );
     project.task("check", "second", &format!("description = \"t\"\n{REFUSING}"), "touch \"$MARK\"");
     project.task(
         "check",
@@ -1295,13 +1328,14 @@ fn a_busy_group_refuses_a_run_that_asks_to_be_refused() {
         "description = \"t\"\n[concurrency]\ngroup = \"assets\"\non_busy = \"refuse\"\n",
         "echo other",
     );
-    let holder = Holder::start(project.x(&["first"]), "first", &scratch.0);
+    let holder = Holder::start(project.x(&["first", "--tag=arg-sentinel"]), "first", &scratch.0);
     let mark = scratch.path("ran");
     let (status, stdout, stderr) = split(project.x(&["second"]).env("MARK", &mark));
     assert_eq!(status, 75, "{stdout}{stderr}");
     let checkout = project.dir.0.display().to_string();
     assert!(stderr.contains("editor is held by first (pid "), "{stderr}");
     assert!(stderr.contains(&format!("in {checkout}")), "{stderr}");
+    assert!(!stdout.contains("sentinel") && !stderr.contains("sentinel"), "{stdout}{stderr}");
     assert_eq!(last_line(&stdout), "[second] exit=75 (busy: editor)", "{stdout}");
     assert!(!mark.exists());
     let (status, output) = project.run(&["other"]);
@@ -2078,6 +2112,27 @@ fn a_quiet_requirement_shows_its_output_only_when_it_fails() {
     let (status, stdout, stderr) = split(&mut project.x(&["import"]));
     assert_eq!(status, 0, "{stdout}{stderr}");
     assert_eq!(stdout, "importing\n[import] exit=0\n", "named on the line, it shows its output");
+}
+
+#[test]
+fn quiet_replays_only_what_a_failed_requirement_printed() {
+    for parallel in [true, false] {
+        let project = Project::new();
+        project.task(
+            "check",
+            "prepare",
+            "quiet = true\nenv = { EMITTED = 'printed-sentinel', OTHER = 'private-sentinel' }",
+            r#"echo "$EMITTED"; echo "diagnostic" >&2; exit "$RESULT""#,
+        );
+        project.task("check", "top", &format!("requires = ['prepare']\nparallel = {parallel}"), "true");
+        for code in [0, 7] {
+            let (status, output) = run(project.x(&["top"]).env("RESULT", code.to_string()));
+            assert_eq!(status, code, "{output}");
+            assert_eq!(output.matches("printed-sentinel").count(), usize::from(code != 0), "{output}");
+            assert_eq!(output.matches("diagnostic").count(), usize::from(code != 0), "{output}");
+            assert!(!output.contains("private-sentinel"), "{output}");
+        }
+    }
 }
 
 #[test]
