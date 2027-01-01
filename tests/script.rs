@@ -301,6 +301,77 @@ fn run_rejects_invalid_idle_settings_before_opening_output() {
 }
 
 #[test]
+fn lua_run_releases_its_registration_on_all_return_paths() {
+    for (spec, expected) in [
+        (r#""sh", "-c", "exit 7""#, "true\texit\t7"),
+        (r#""sleep", "5", idle = 0.25"#, "true\tstall\t143"),
+        (r#""sleep", "5", logs = {"bad\0path"}"#, "true\tunavailable"),
+        (r#""/missing/command""#, "false"),
+    ] {
+        let dir = TempDir::new();
+        let registry = dir.path("watchers");
+        fs::create_dir(&registry).unwrap();
+        fs::write(registry.join("other"), "live").unwrap();
+        let source = format!(
+            r#"
+            print(pcall(caim.run, {{ {spec}, output = "out" }}))
+            local f = assert(io.open("finished", "w"))
+            f:write("finished")
+            f:close()
+            caim.exit(caim.spawn{{ "sh", "-c", '"$CAIM" written gate 5' }})
+        "#
+        );
+        fs::write(dir.path("finished"), "").unwrap();
+        fs::write(dir.path("gate"), "").unwrap();
+        let child = spawn(
+            script(&dir, &source)
+                .env("CAIM_WATCHERS", &registry)
+                .env("CAIM", env!("CARGO_BIN_EXE_caim"))
+                .current_dir(&dir.0),
+        );
+        let ready = run(caim().args(["written", &dir.text("finished"), "5"]));
+        let registered = registry.join(child.id().to_string()).exists();
+        append(&dir.path("gate"), b"go");
+        let (status, output) = finish(child);
+        assert_eq!((ready.0, status), (0, 0), "{spec}: {output}");
+        assert!(output.contains(expected), "{spec}: {output}");
+        assert!(!registered, "{spec}: still registered after returning");
+        assert_eq!(fs::read_dir(&registry).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(registry.join("other")).unwrap(), "live");
+    }
+}
+
+#[test]
+fn lua_run_fails_before_launch_if_the_parent_cannot_be_notified() {
+    let dir = TempDir::new();
+    fs::write(dir.path("blocked"), "intact").unwrap();
+    let source = r#"caim.run{ "touch", "ran", output = "out" }"#;
+    let (status, output) = run(script(&dir, source).current_dir(&dir.0).env("CAIM_WATCHERS", dir.path("blocked")));
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("blocked"), "{output}");
+    assert!(!dir.path("ran").exists());
+    assert_eq!(fs::read_to_string(dir.path("blocked")).unwrap(), "intact");
+}
+
+#[test]
+fn nested_run_from_a_standalone_script_yields_to_the_inner_guard() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.path("inner.lua"),
+        r#"
+        local reason, status = caim.run{ "sleep", "0.85", idle = 3, output = "child.log" }
+        assert(reason == "exit" and status == 0)
+    "#,
+    )
+    .unwrap();
+    let source = r#"
+        print(caim.run{ os.getenv("CAIM"), "script", "inner.lua", output = "log", idle = 0.5 })
+    "#;
+    let (status, output) = run(script(&dir, source).env("CAIM", env!("CARGO_BIN_EXE_caim")).current_dir(&dir.0));
+    assert_eq!((status, output.as_str()), (0, "exit\t0\n"));
+}
+
+#[test]
 fn run_starts_its_output_empty() {
     let dir = TempDir::new();
     fs::write(dir.path("run.log"), "FAIL from the run before\n").unwrap();
@@ -973,11 +1044,15 @@ fn a_termination_signal_during_a_run_ends_the_script_there() {
         caim.run{ "sh", "-c", "echo ran > '" .. dir .. "/second'", output = dir .. "/second.log", idle = 600 }
         print("not reached")
     "#;
-    let child = spawn(&mut script(&dir, source));
+    let registry = dir.path("watchers");
+    let child = spawn(script(&dir, source).env("CAIM_WATCHERS", &registry));
     assert_eq!(fs::read_to_string(dir.path("started.fifo")).unwrap(), "started\n");
+    let registration = registry.join(child.id().to_string());
+    let registered = registration.exists();
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     let (status, output) = finish(child);
     assert_eq!(status, 128 + libc::SIGTERM, "{output}");
+    assert!(registered && !registration.exists());
     assert!(!output.contains("not reached"), "{output}");
     assert!(!dir.path("second").exists(), "the next run started after TERM: {output}");
     assert_eq!(fs::read_to_string(dir.path("cleaned")).unwrap(), "yes");

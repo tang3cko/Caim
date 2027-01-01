@@ -470,8 +470,8 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
             let idle = plan.idle.unwrap_or(crate::progress::STALL_SECONDS);
             File::create(&plan.output)
                 .map_err(|error| mlua::Error::runtime(format!("run: {}: {error}", plan.output)))?;
-            let ended = native::supervise(
-                &plan,
+            let ended = native::supervise_run(
+                plan,
                 Report {
                     started: &mut |_| {},
                     stalled: &mut |pid| eprintln!("{}", native::stall_message(pid, idle)),

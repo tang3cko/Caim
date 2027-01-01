@@ -8,6 +8,7 @@ pub mod init;
 pub mod native;
 mod output;
 pub mod progress;
+mod run_directory;
 pub mod script;
 pub mod sha256;
 pub mod tasks;

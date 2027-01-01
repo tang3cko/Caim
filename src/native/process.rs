@@ -3,6 +3,7 @@ use super::os::{self, Queue};
 use super::watch::{Clock, Monotonic, Registration, Stream, WatchPlan, Watched, stall_message, watch_with};
 use crate::error::{Error, Result};
 use crate::progress::Written;
+use crate::run_directory::RunDirectory;
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
@@ -439,6 +440,26 @@ pub fn supervise(plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
     supervise_on(&mut Monotonic, plan, report)
 }
 
+pub(crate) fn supervise_run(mut plan: RunPlan, report: Report<'_>) -> Result<Ended> {
+    if plan.registration.is_empty() {
+        plan.registration = std::env::var("CAIM_WATCHERS").unwrap_or_default();
+    }
+    let directory;
+    if plan.defer.is_empty() {
+        directory = RunDirectory::new()?;
+        plan.defer = directory.text("");
+    } else if Path::new(&plan.defer).is_relative() {
+        plan.defer = std::path::absolute(&plan.defer)
+            .map_err(|error| Error::io("resolve the watcher directory", error))?
+            .to_string_lossy()
+            .into_owned();
+    }
+    if !plan.environment.iter().any(|(name, _)| name == "CAIM_WATCHERS") {
+        plan.environment.push(("CAIM_WATCHERS".into(), plan.defer.clone()));
+    }
+    supervise(&plan, report)
+}
+
 pub fn supervise_on(clock: &mut dyn Clock, plan: &RunPlan, report: Report<'_>) -> Result<Ended> {
     let Report { started: on_start, stalled: on_stall, unavailable: on_unavailable, stops, output } = report;
     let queue = Queue::new()?;
@@ -496,8 +517,8 @@ pub fn run(plan: &RunPlan) -> Result<i32> {
     let mut stdout = io::stdout();
     let idle = plan.idle.unwrap_or_default();
     write_outcome(&plan.outcome, "")?;
-    let ended = supervise(
-        plan,
+    let ended = supervise_run(
+        plan.clone(),
         Report {
             started: &mut |pid| {
                 println!("[run] pid {pid}");
