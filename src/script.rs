@@ -183,6 +183,38 @@ fn default_signals(command: &mut Command) {
     }
 }
 
+fn stall_hook(value: Value) -> mlua::Result<Option<native::StallHook>> {
+    let invalid = || mlua::Error::runtime("run takes on_stall, a nonempty shell command or argument list");
+    let text = |value: Value| {
+        let Value::String(string) = value else { return Err(invalid()) };
+        let text = string.to_str().map_err(|_| invalid())?;
+        if text.contains('\0') {
+            return Err(invalid());
+        }
+        Ok(text.to_owned())
+    };
+    match value {
+        Value::Nil => Ok(None),
+        Value::String(_) => {
+            let command = text(value)?;
+            if command.trim().is_empty() {
+                return Err(invalid());
+            }
+            Ok(Some(native::StallHook::shell(command)))
+        }
+        Value::Table(args) => {
+            let command = args.sequence_values::<Value>().map(|v| text(v?)).collect::<mlua::Result<Vec<_>>>()?;
+            if command.first().is_none_or(|name| name.trim().is_empty())
+                || args.pairs::<Value, Value>().count() != command.len()
+            {
+                return Err(invalid());
+            }
+            Ok(Some(native::StallHook { command, ..Default::default() }))
+        }
+        _ => Err(invalid()),
+    }
+}
+
 fn run_plan(spec: &Table, inherited_idle: Option<&str>) -> mlua::Result<RunPlan> {
     let command: Vec<String> = spec.sequence_values::<String>().collect::<mlua::Result<_>>()?;
     if command.is_empty() {
@@ -225,6 +257,7 @@ fn run_plan(spec: &Table, inherited_idle: Option<&str>) -> mlua::Result<RunPlan>
         command,
         output: output.clone(),
         idle: Some(idle),
+        on_stall: stall_hook(spec.get("on_stall")?)?,
         watch: WatchPlan { logs, directories, ..WatchPlan::default() },
         steps: steps(spec.get("steps")?)?,
         environment,

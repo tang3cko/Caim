@@ -38,6 +38,7 @@ function Verdict:finish() end
 ---@field logs? string[]
 ---@field dirs? string[]
 ---@field idle? number
+---@field on_stall? string|string[]
 ---@field steps? string[]
 ---@field env? table<string, string>
 

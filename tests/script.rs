@@ -582,6 +582,54 @@ fn run_stops_a_command_that_stops_making_progress() {
 }
 
 #[test]
+fn run_accepts_shell_and_argv_on_stall_diagnostics() {
+    let dir = TempDir::new();
+    let source = r#"
+        local body = [[kill -0 "$CAIM_PID" && echo "$CAIM_PID:${COMMAND_ONLY-unset}" >> samples; echo diagnostic]]
+        for _, hook in ipairs({body, {"sh", "-c", body}}) do
+            print(caim.run{ "sh", "-c", "echo $$ >> pids; exec sleep 30", idle = 0.25, output = "out",
+                env = { COMMAND_ONLY = "private" }, on_stall = hook })
+        end
+        print(caim.run{ "sleep", "30", idle = 0.25, output = "out" })
+    "#;
+    let output = script(&dir, source).env_remove("COMMAND_ONLY").current_dir(&dir.0).output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(output.stdout, b"stall\t143\nstall\t143\nstall\t143\n");
+    assert_eq!(stderr.matches("diagnostic\n").count(), 2, "{stderr}");
+    let pids = fs::read_to_string(dir.path("pids")).unwrap();
+    let samples = fs::read_to_string(dir.path("samples")).unwrap();
+    assert_eq!(samples, pids.replace('\n', ":unset\n"));
+    assert_eq!(fs::read(dir.path("out")).unwrap(), b"");
+}
+
+#[test]
+fn a_missing_on_stall_executable_still_allows_the_run_to_stop() {
+    let dir = TempDir::new();
+    let source = r#"print(caim.run{ "sleep", "30", idle = 0.25, output = "out", on_stall = {"/missing/hook"} })"#;
+    let (status, output) = run(script(&dir, source).current_dir(&dir.0));
+    assert_eq!(status, 0, "{output}");
+    assert!(output.contains("[on_stall]") && output.contains("/missing/hook"), "{output}");
+    assert!(output.ends_with("stall\t143\n"), "{output}");
+}
+
+#[test]
+fn run_rejects_invalid_on_stall_commands_before_touching_output() {
+    let dir = TempDir::new();
+    fs::write(dir.path("out"), b"before").unwrap();
+    let source = r#"
+        for _, hook in ipairs({false, 42, " ", "bad\0", {}, {""}, {"sh", 1}, {cmd="foo"}, {[2]="foo"}, {"cmd", "bad\0"}}) do
+            local ok, err = pcall(caim.run, { "touch", "ran", output = "out", on_stall = hook })
+            assert(not ok and tostring(err):match("on_stall"), tostring(err))
+        end
+    "#;
+    let (status, output) = run(script(&dir, source).current_dir(&dir.0));
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(fs::read(dir.path("out")).unwrap(), b"before");
+    assert!(!dir.path("ran").exists());
+}
+
+#[test]
 fn deferred_functions_run_last_first_whatever_ends_the_script() {
     let dir = TempDir::new();
     let note =
