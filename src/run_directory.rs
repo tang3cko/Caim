@@ -7,7 +7,9 @@ pub(crate) struct RunDirectory(PathBuf);
 
 impl RunDirectory {
     pub(crate) fn new() -> Result<Self> {
-        let template = CString::new(std::env::temp_dir().join("caim.XXXXXX").to_string_lossy().into_owned())
+        let root = std::path::absolute(std::env::temp_dir())
+            .map_err(|error| Error::io("resolve the temporary directory", error))?;
+        let template = CString::new(root.join("caim.XXXXXX").to_string_lossy().into_owned())
             .map_err(|_| Error::Unavailable("the temporary directory's path holds a NUL byte".into()))?;
         let mut bytes = template.into_bytes_with_nul();
         if unsafe { libc::mkdtemp(bytes.as_mut_ptr() as *mut libc::c_char) }.is_null() {

@@ -525,7 +525,7 @@ fn nested_run_respects_explicit_registration_and_defer_directories() {
                 "--register",
                 "parent",
                 "--defer",
-                &dir.text("children"),
+                "children",
                 "--step",
                 "TERM:2",
                 "--",

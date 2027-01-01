@@ -2135,6 +2135,28 @@ fn nested_run_through_the_cli_defers_the_task_guard() {
 }
 
 #[test]
+fn nested_run_keeps_its_registration_across_a_change_of_directory() {
+    let project = Project::new();
+    for tmp in ["scratch", "scripts/scratch"] {
+        fs::create_dir(project.dir.path(tmp)).unwrap();
+    }
+    lua_task(
+        &project,
+        "build",
+        "dir = 'scripts'\nidle = 0.5",
+        r#"
+        local reason, status = caim.run{ "sleep", "0.85", idle = 3, output = "log" }
+        assert(reason == "exit" and status == 0)
+        "#,
+    );
+    let (status, output) = run(project.x(&["build"]).current_dir(&project.dir.0).env("TMPDIR", "scratch"));
+    assert_eq!(status, 0, "{output}");
+    for tmp in ["scratch", "scripts/scratch"] {
+        assert_eq!(fs::read_dir(project.dir.path(tmp)).unwrap().count(), 0, "{tmp}");
+    }
+}
+
+#[test]
 fn nested_run_from_lua_yields_to_the_next_task_guard() {
     let project = Project::new();
     project.task("check", "leaf", "idle = 3", "exec sleep 0.85");

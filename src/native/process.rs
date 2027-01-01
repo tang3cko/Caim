@@ -448,6 +448,11 @@ pub(crate) fn supervise_run(mut plan: RunPlan, report: Report<'_>) -> Result<End
     if plan.defer.is_empty() {
         directory = RunDirectory::new()?;
         plan.defer = directory.text("");
+    } else if Path::new(&plan.defer).is_relative() {
+        plan.defer = std::path::absolute(&plan.defer)
+            .map_err(|error| Error::io("resolve the watcher directory", error))?
+            .to_string_lossy()
+            .into_owned();
     }
     if !plan.environment.iter().any(|(name, _)| name == "CAIM_WATCHERS") {
         plan.environment.push(("CAIM_WATCHERS".into(), plan.defer.clone()));
