@@ -1703,6 +1703,90 @@ fn an_invalid_inherited_idle_prevents_even_the_lock_hook() {
 }
 
 #[test]
+fn on_stall_runs_in_the_project_before_after_hooks() {
+    let project = Project::new();
+    project.hook(
+        "diagnose",
+        r#"
+        kill -0 "$CAIM_PID" || exit 9
+        echo "$CAIM_TASK:$CAIM_PID:$CAIM_ARG_TAG:${COMMAND_ONLY-unset}" >> order
+        echo "diagnostic"
+        exit 7
+    "#,
+    );
+    project.written(
+        r#"
+[hooks.report]
+run = 'echo "after:$CAIM_STATUS" >> order'
+[tasks.build]
+dir = "scripts"
+run = 'echo $$ > ../pid; exec sleep 30'
+on_stall = "diagnose"
+after = ["report"]
+idle = 1
+env = {COMMAND_ONLY = "private"}
+[[tasks.build.args]]
+name = "tag"
+help = "the tag"
+"#,
+    );
+    let (status, plan) = project.run(&["--dry-run", "build", "--tag=example"]);
+    assert_eq!(status, 0, "{plan}");
+    assert!(plan.contains("on_stall hook: diagnose"), "{plan}");
+    project.untouched(&[]);
+    let (status, stdout, stderr) = split(project.x(&["build", "--tag=example"]).env_remove("COMMAND_ONLY"));
+    assert_eq!(status, 124, "{stdout}{stderr}");
+    let pid = fs::read_to_string(project.dir.path("pid")).unwrap();
+    let order = fs::read_to_string(project.dir.path("order")).unwrap();
+    assert_eq!(order, format!("build:{}:example:unset\nafter:124\n", pid.trim()), "{stderr}");
+    assert!(stderr.contains("diagnostic") && stderr.contains("[on_stall] exit 7"), "{stderr}");
+    assert_eq!(stdout, "[build] exit=124 (stalled)\n");
+    assert!(!alive(pid.trim().parse().unwrap()));
+}
+
+#[test]
+fn on_stall_requires_a_known_hook_and_a_guarded_task() {
+    for (settings, message) in
+        [("on_stall = 'absent'", "no hook absent"), ("on_stall = 'diagnose'\nguard = false", "on_stall requires")]
+    {
+        let project = Project::new();
+        project.hook("diagnose", "touch ran");
+        project.task("check", "build", settings, "touch ran");
+        let (status, output) = project.run(&["build"]);
+        assert_eq!(status, 78, "{output}");
+        assert!(output.contains(message), "{output}");
+        project.untouched(&[]);
+    }
+}
+
+#[test]
+fn on_stall_does_not_recurse_into_lock_or_after_hooks() {
+    for setting in ["lock = 'hang'", "after = ['hang']"] {
+        let project = Project::new();
+        project.hook("diagnose", "touch sampled");
+        project.hook("hang", "exec sleep 30");
+        project.written(&format!("\n[tasks.build]\nrun = 'true'\non_stall = 'diagnose'\nidle = 0.5\n{setting}\n"));
+        let (status, output) = project.run(&["build"]);
+        assert_eq!(status, 124, "{output}");
+        assert!(output.contains("the hang hook"), "{output}");
+        project.untouched(&[]);
+    }
+}
+
+#[test]
+fn on_stall_keeps_parallel_diagnostics_on_stderr() {
+    let project = Project::new();
+    project.hook("diagnose", "echo diagnostic");
+    project.task("check", "kid", "on_stall = 'diagnose'\nidle = 0.25\nquiet = true", "exec sleep 30");
+    project.task("check", "top", "requires = ['kid']\nparallel = true", "touch ran");
+    let (status, stdout, stderr) = split(&mut project.x(&["top"]));
+    assert_eq!(status, 124, "{stdout}{stderr}");
+    assert_eq!(stderr.matches("[kid] diagnostic\n").count(), 1, "{stderr}");
+    assert!(!stdout.contains("diagnostic"), "{stdout}");
+    project.untouched(&[]);
+}
+
+#[test]
 fn a_task_declares_its_idle_time_and_stop_steps() {
     let project = Project::new();
     project.task(
