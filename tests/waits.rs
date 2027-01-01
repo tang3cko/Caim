@@ -236,6 +236,52 @@ fn cli_usage() {
 }
 
 #[test]
+fn run_does_not_start_without_a_writable_outcome() {
+    let dir = TempDir::new();
+    let (status, output) = run(caim().current_dir(&dir.0).args([
+        "run",
+        "--idle",
+        "5",
+        "--output",
+        "out",
+        "--outcome",
+        "missing/result",
+        "--step",
+        "TERM:1",
+        "--",
+        "touch",
+        "ran",
+    ]));
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("missing/result"), "{output}");
+    assert!(!dir.path("ran").exists());
+}
+
+#[test]
+fn run_reports_an_outcome_lost_after_start() {
+    let dir = TempDir::new();
+    fs::create_dir(dir.path("results")).unwrap();
+    let (status, output) = run(caim().current_dir(&dir.0).args([
+        "run",
+        "--idle",
+        "5",
+        "--output",
+        "out",
+        "--outcome",
+        "results/log",
+        "--step",
+        "TERM:1",
+        "--",
+        "mv",
+        "results",
+        "moved",
+    ]));
+    assert_eq!(status, 125, "{output}");
+    assert!(output.contains("results/log"), "{output}");
+    assert!(dir.path("moved/log").exists());
+}
+
+#[test]
 fn run_records_the_exit() {
     let dir = TempDir::new();
     let args = [

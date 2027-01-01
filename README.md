@@ -209,7 +209,7 @@ caim stop --group G --step TERM:20 --step KILL:20
 | 125 | the watch itself failed |
 | 128+N | caim was interrupted by signal N |
 
-`run` exits 0 whenever its command exited, and writes how it ended (`exit N`, `stall status=N`, `interrupted SIG status=N`, `unavailable status=N`) to its `--outcome` file.
+`run` writes how its command ended (`exit N`, `stall status=N`, `interrupted SIG status=N`, `unavailable status=N`) to its `--outcome` file. It exits 0 when the command exits and the result is recorded. If Caim cannot clear the file before starting or write the result afterward, it exits 125.
 
 ### Freshness stamps
 
