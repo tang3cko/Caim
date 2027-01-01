@@ -230,13 +230,28 @@ fn run_takes_its_idle_from_the_task() {
     let source = r#"print(caim.run{ "true", output = caim.args.dir .. "/run.log" })"#;
     assert_eq!(run(script(&dir, source).env_remove("CAIM_STALL_SECONDS")), (0, "exit\t0\n".into()));
     assert_eq!(run(script(&dir, source).env("CAIM_STALL_SECONDS", "30")), (0, "exit\t0\n".into()));
-    let (status, output) = run(script(&dir, source).env("CAIM_STALL_SECONDS", "soon"));
-    assert_eq!(status, 125);
-    assert!(output.contains("CAIM_STALL_SECONDS"), "{output}");
-    let given = r#"caim.run{ "true", output = caim.args.dir .. "/run.log", idle = 0 }"#;
-    let (status, output) = run(&mut script(&dir, given));
-    assert_eq!(status, 125);
-    assert!(output.contains("idle"), "{output}");
+    let given = r#"print(caim.run{ "true", output = caim.args.dir .. "/run.log", idle = 30 })"#;
+    assert_eq!(run(script(&dir, given).env("CAIM_STALL_SECONDS", "bad")), (0, "exit\t0\n".into()));
+}
+
+#[test]
+fn run_rejects_invalid_idle_settings_before_opening_output() {
+    let dir = TempDir::new();
+    fs::write(dir.path("run.log"), "unchanged").unwrap();
+    for idle in ["-1", "0", "math.huge", "0/0"] {
+        let source = format!(r#"caim.run{{ "true", output = caim.args.dir .. "/run.log", idle = {idle} }}"#);
+        let (status, output) = run(script(&dir, &source).env("CAIM_STALL_SECONDS", "30"));
+        assert_eq!(status, 125, "{idle}: {output}");
+        assert!(output.contains("idle"), "{idle}: {output}");
+        assert_eq!(fs::read_to_string(dir.path("run.log")).unwrap(), "unchanged");
+    }
+    let source = r#"caim.run{ "true", output = caim.args.dir .. "/run.log" }"#;
+    for idle in ["-1", "0", "inf", "NaN", "", "soon"] {
+        let (status, output) = run(script(&dir, source).env("CAIM_STALL_SECONDS", idle));
+        assert_eq!(status, 125, "{idle}: {output}");
+        assert!(output.contains("CAIM_STALL_SECONDS"), "{idle}: {output}");
+        assert_eq!(fs::read_to_string(dir.path("run.log")).unwrap(), "unchanged");
+    }
 }
 
 #[test]

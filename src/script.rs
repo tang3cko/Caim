@@ -183,7 +183,7 @@ fn default_signals(command: &mut Command) {
     }
 }
 
-fn run_plan(spec: &Table) -> mlua::Result<RunPlan> {
+fn run_plan(spec: &Table, inherited_idle: Option<&str>) -> mlua::Result<RunPlan> {
     let command: Vec<String> = spec.sequence_values::<String>().collect::<mlua::Result<_>>()?;
     if command.is_empty() {
         return Err(mlua::Error::runtime("run needs a command"));
@@ -192,14 +192,14 @@ fn run_plan(spec: &Table) -> mlua::Result<RunPlan> {
         .get::<Option<String>>("output")?
         .ok_or_else(|| mlua::Error::runtime("run needs output, the file for the command's output"))?;
     let positive = |seconds: &f64| seconds.is_finite() && *seconds > 0.0;
-    let idle = match (spec.get::<Option<f64>>("idle")?, std::env::var("CAIM_STALL_SECONDS")) {
+    let idle = match (spec.get::<Option<f64>>("idle")?, inherited_idle) {
         (Some(idle), _) => Some(idle)
             .filter(positive)
             .ok_or_else(|| mlua::Error::runtime("run takes idle, a positive number of seconds"))?,
-        (None, Ok(text)) => text.parse::<f64>().ok().filter(positive).ok_or_else(|| {
+        (None, Some(text)) => text.parse::<f64>().ok().filter(positive).ok_or_else(|| {
             mlua::Error::runtime(format!("run: CAIM_STALL_SECONDS={text:?} is not a positive number"))
         })?,
-        (None, Err(_)) => crate::progress::STALL_SECONDS,
+        (None, None) => crate::progress::STALL_SECONDS,
     };
     let output = absolute(&output).map_err(|error| mlua::Error::runtime(format!("run: {error}")))?;
     let paths = |key: &str| -> mlua::Result<Vec<String>> {
@@ -433,7 +433,7 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
     caim.set(
         "run",
         lua.create_function(move |_, spec: Table| {
-            let plan = run_plan(&spec)?;
+            let plan = run_plan(&spec, std::env::var("CAIM_STALL_SECONDS").ok().as_deref())?;
             let idle = plan.idle.unwrap_or(crate::progress::STALL_SECONDS);
             File::create(&plan.output)
                 .map_err(|error| mlua::Error::runtime(format!("run: {}: {error}", plan.output)))?;
@@ -909,7 +909,7 @@ mod tests {
     fn plan_of(source: &str) -> mlua::Result<RunPlan> {
         let lua = Lua::new();
         let spec: Table = lua.load(source).eval()?;
-        run_plan(&spec)
+        run_plan(&spec, None)
     }
 
     struct Scratch(String);
@@ -990,6 +990,17 @@ mod tests {
         std::fs::write(path, "READY\n").unwrap();
         assert!(!queue.wait(Some(0.0)).unwrap().is_empty());
         assert!(target.matches(&queue).unwrap());
+    }
+
+    #[test]
+    fn a_run_selects_its_idle_from_the_script_then_the_task_then_the_default() {
+        let lua = Lua::new();
+        let spec: Table = lua.load(r#"return { "true", output = "run.log" }"#).eval().unwrap();
+        assert_eq!(run_plan(&spec, None).unwrap().idle, Some(180.0));
+        assert_eq!(run_plan(&spec, Some("0.25")).unwrap().idle, Some(0.25));
+        spec.set("idle", 2).unwrap();
+        assert_eq!(run_plan(&spec, Some("0.25")).unwrap().idle, Some(2.0));
+        assert_eq!(run_plan(&spec, Some("bad")).unwrap().idle, Some(2.0));
     }
 
     #[test]
