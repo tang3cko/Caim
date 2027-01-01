@@ -2,7 +2,7 @@ use crate::concurrency::{self, Concurrency, Holder, Outcome};
 use crate::error::{BUSY, CANNOT_EXECUTE, CONFIG, Error, FAILED, NOT_FOUND, OK, Result, STALLED, USAGE, not_started};
 use crate::held::Held;
 use crate::native::{self, Ended, Report, RunPlan, StopStep, WatchPlan};
-use crate::output::Output;
+use crate::output::{Output, WorkerOutput};
 use regex::Regex;
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -1188,22 +1188,29 @@ impl<'a> Runner<'a> {
         let done = self.done.iter().cloned().collect::<Vec<_>>().join("\n");
         let queue = native::Queue::new().map_err(|_| (Reason::Unavailable, FAILED))?;
         let mut running = Vec::new();
-        let mut waiting = BTreeSet::new();
+        let mut waiting = BTreeMap::new();
         let result = (|| -> Result<()> {
             queue.termination()?;
             for (other, other_values, key) in &pending {
                 let args = command_line(other, other_values);
+                let (exited, until_exit) =
+                    io::pipe().map_err(|error| Error::io("create worker notification", error))?;
+                let exited = std::sync::Arc::new(exited);
                 let mut child = start_worker(&executable, &self.root, &done, &args)
                     .map_err(|error| Error::io(format!("start {}", other.name), error))?;
                 let pid = child.id() as i32;
                 let prefix = format!("[{}] ", other.name);
                 let held = other.declaration.quiet.then(std::sync::Arc::default);
                 let out = self.out.borrow();
-                let stdout =
-                    child.stdout.take().map(|pipe| prefixed(pipe, prefix.clone(), out.stdout.clone(), held.clone()));
-                let stderr = child.stderr.take().map(|pipe| prefixed(pipe, prefix, out.stderr.clone(), None));
+                let stdout = child.stdout.take().map(|pipe| {
+                    prefixed(WorkerOutput::new(pipe, exited.clone()), prefix.clone(), out.stdout.clone(), held.clone())
+                });
+                let stderr = child
+                    .stderr
+                    .take()
+                    .map(|pipe| prefixed(WorkerOutput::new(pipe, exited), prefix, out.stderr.clone(), None));
                 running.push((other.name.clone(), key.clone(), child, stdout, stderr, held));
-                waiting.insert(pid);
+                waiting.insert(pid, until_exit);
                 if !queue.process(pid)? {
                     waiting.remove(&pid);
                 }
@@ -1220,7 +1227,7 @@ impl<'a> Runner<'a> {
                 Error::Interrupted(signal) => (signal, Reason::Interrupted, 128 + signal),
                 _ => (libc::SIGTERM, Reason::Unavailable, FAILED),
             };
-            for pid in waiting {
+            for &pid in waiting.keys() {
                 unsafe { libc::kill(pid, signal) };
             }
             self.out.borrow().message(&format!("{}: {error}", task.name));
@@ -1232,6 +1239,7 @@ impl<'a> Runner<'a> {
                     .code()
                     .unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0))
             });
+            waiting.remove(&(child.id() as i32));
             for reader in [stdout, stderr].into_iter().flatten() {
                 let _ = reader.join();
             }

@@ -464,6 +464,27 @@ fn interrupting_a_hook_stops_its_process_group_and_skips_the_next_command() {
 }
 
 #[test]
+fn a_background_hook_writer_cannot_hold_a_parallel_requirement_open() {
+    let project = Project::new();
+    project.hook("hold", r#"printf diagnostic >&2; "$CAIM" written go 30 >/dev/null &"#);
+    project.task("check", "kid", "lock = 'hold'", "true");
+    project.task("check", "top", "requires = ['kid']\nparallel = true", "touch ran");
+    let go = project.dir.path("go");
+    fs::write(&go, "").unwrap();
+    let mut child = spawn(&mut project.x(&["top"]));
+    let line = stdout_line(child.stdout.as_mut().unwrap());
+    let (exited, _) = run(caim().args(["exit", &child.id().to_string(), "3"]));
+    append(&go, b"go");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(line, "[kid] exit=0\n");
+    assert_eq!(exited, 0);
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"[kid] diagnostic\n");
+    assert_eq!(output.stdout, b"[top] exit=0\n");
+    assert!(project.dir.path("ran").exists());
+}
+
+#[test]
 fn a_parallel_hook_stops_a_descendant_that_ignores_term() {
     let project = Project::new();
     project.hook("hold", r#"bash -c 'trap "" TERM; echo $$ > ready; exec tail -f /dev/null' & wait"#);

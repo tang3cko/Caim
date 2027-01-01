@@ -1,12 +1,58 @@
 use crate::held::Held;
 use crate::native::TERMINATION;
 use std::fs::File;
-use std::io::{self, Write};
-use std::os::fd::AsFd;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+pub(crate) struct WorkerOutput<R> {
+    pipe: R,
+    exited: Arc<io::PipeReader>,
+    remaining: Option<usize>,
+}
+
+impl<R> WorkerOutput<R> {
+    pub fn new(pipe: R, exited: Arc<io::PipeReader>) -> Self {
+        Self { pipe, exited, remaining: None }
+    }
+}
+
+impl<R: Read + AsRawFd> Read for WorkerOutput<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let left = if let Some(left) = self.remaining {
+            left
+        } else {
+            let fd = self.pipe.as_raw_fd();
+            let watch = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let mut fds = [watch(fd), watch(self.exited.as_raw_fd())];
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if fds[1].revents == 0 {
+                return self.pipe.read(buffer);
+            }
+            let mut available: libc::c_int = 0;
+            if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            available.max(0) as usize
+        };
+        self.remaining = Some(left);
+        if left == 0 {
+            return Ok(0);
+        }
+        let limit = buffer.len().min(left);
+        let count = self.pipe.read(&mut buffer[..limit])?;
+        self.remaining = Some(left - count);
+        Ok(count)
+    }
+}
 
 enum Request {
     Write,
@@ -115,5 +161,27 @@ impl Write for &Output {
     fn flush(&mut self) -> io::Result<()> {
         self.drain(None);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_exit_limits_later_reads_to_the_buffered_bytes() {
+        let (pipe, mut writer) = io::pipe().unwrap();
+        let (exited, until_exit) = io::pipe().unwrap();
+        let mut reader = WorkerOutput::new(pipe, Arc::new(exited));
+        writer.write_all(b"early").unwrap();
+        drop(until_exit);
+        let mut first = [0; 2];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"ea");
+        writer.write_all(b"late").unwrap();
+        drop(writer);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"rly");
     }
 }
