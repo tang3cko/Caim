@@ -171,13 +171,17 @@ impl Appended {
         Ok(())
     }
 
+    pub(crate) fn invalidate(&mut self) {
+        self.identity = None;
+        self.offset = 0;
+    }
+
     pub fn next(&mut self, filesystem: &mut dyn FileSystem, budget: u64) -> Result<Chunk> {
         let mut chunk = Chunk::default();
         let state = match filesystem.stat(&self.file)? {
             Some(state) if state.kind == Kind::File => state,
             _ => {
-                self.identity = None;
-                self.offset = 0;
+                self.invalidate();
                 return Ok(chunk);
             }
         };
@@ -215,6 +219,10 @@ impl LogFollower {
 
     pub fn baseline(&mut self, filesystem: &mut dyn FileSystem) -> Result<()> {
         self.input.baseline(filesystem)
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.input.invalidate();
     }
 
     pub fn advance(&mut self, filesystem: &mut dyn FileSystem, budget: u64) -> Result<(bool, bool)> {

@@ -1425,6 +1425,29 @@ fn a_task_can_be_a_lua_script() {
 }
 
 #[test]
+fn a_script_can_remove_its_declared_log_and_folder_before_returning() {
+    let project = Project::new();
+    lua_task(
+        &project,
+        "clear",
+        "",
+        r#"for i = 1, 8 do
+            local work = "work-" .. i
+            assert(os.execute("mkdir " .. work))
+            local log = work .. "/run.log"
+            assert(io.open(log, "w")):close()
+            assert(caim.declare("log", log))
+            local ended, status = caim.run{ "rm", "-r", work, output = "cleanup.log" }
+            assert(ended == "exit" and status == 0)
+        end"#,
+    );
+    let (status, output) = project.run(&["clear"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(last_line(&output), "[clear] exit=0");
+    project.untouched(&["cleanup.log"]);
+}
+
+#[test]
 fn a_script_task_that_stops_making_progress_is_stopped() {
     let project = Project::new();
     lua_task(
