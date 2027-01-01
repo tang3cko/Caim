@@ -17,9 +17,12 @@ pub const MODE: &str = "script";
 const PRELUDE: &str = r#"
 local start_task, mark = ...
 local yield = coroutine.yield
-local function wait(...)
-  if not coroutine.isyieldable() then error("a deferred function cannot wait", 3) end
+local function begin_wait()
+  if not coroutine.isyieldable() then error("a deferred function cannot wait", 4) end
   if mark then mark() end
+end
+local function wait(...)
+  begin_wait()
   return yield(...)
 end
 function caim.exit(pid) return wait("exit", pid) end
@@ -27,7 +30,10 @@ function caim.first(pids) return wait("first", pids) end
 function caim.line(path, pattern, pid) return wait("line", path, pattern, pid) end
 function caim.join(id) return wait("join", id) end
 function caim.usage(message) return wait("usage", message) end
-function caim.invoke(name, args) return caim.exit(start_task(name, args)) end
+function caim.invoke(name, args)
+  begin_wait()
+  return yield("exit", start_task(name, args))
+end
 
 local run = caim.run
 function caim.run(spec)
@@ -177,7 +183,7 @@ fn default_signals(command: &mut Command) {
     }
 }
 
-fn run_plan(spec: &Table) -> mlua::Result<RunPlan> {
+fn run_plan(spec: &Table, inherited_idle: Option<&str>) -> mlua::Result<RunPlan> {
     let command: Vec<String> = spec.sequence_values::<String>().collect::<mlua::Result<_>>()?;
     if command.is_empty() {
         return Err(mlua::Error::runtime("run needs a command"));
@@ -186,14 +192,14 @@ fn run_plan(spec: &Table) -> mlua::Result<RunPlan> {
         .get::<Option<String>>("output")?
         .ok_or_else(|| mlua::Error::runtime("run needs output, the file for the command's output"))?;
     let positive = |seconds: &f64| seconds.is_finite() && *seconds > 0.0;
-    let idle = match (spec.get::<Option<f64>>("idle")?, std::env::var("CAIM_STALL_SECONDS")) {
+    let idle = match (spec.get::<Option<f64>>("idle")?, inherited_idle) {
         (Some(idle), _) => Some(idle)
             .filter(positive)
             .ok_or_else(|| mlua::Error::runtime("run takes idle, a positive number of seconds"))?,
-        (None, Ok(text)) => text.parse::<f64>().ok().filter(positive).ok_or_else(|| {
+        (None, Some(text)) => text.parse::<f64>().ok().filter(positive).ok_or_else(|| {
             mlua::Error::runtime(format!("run: CAIM_STALL_SECONDS={text:?} is not a positive number"))
         })?,
-        (None, Err(_)) => crate::progress::STALL_SECONDS,
+        (None, None) => crate::progress::STALL_SECONDS,
     };
     let output = absolute(&output).map_err(|error| mlua::Error::runtime(format!("run: {error}")))?;
     let paths = |key: &str| -> mlua::Result<Vec<String>> {
@@ -240,7 +246,7 @@ fn steps(given: Option<Vec<String>>) -> mlua::Result<Vec<StopStep>> {
 
 enum Target {
     Open { watch: LineWatch, _registered: Watch },
-    Absent { path: String, pattern: String, anchor: String, _registered: Watch },
+    Absent { path: String, pattern: String, _registered: Watch },
 }
 
 enum Wait {
@@ -283,48 +289,52 @@ fn nearest_directory(path: &str) -> Result<String> {
 impl Target {
     fn new(queue: &Queue, path: &str, pattern: &str) -> Result<Target> {
         let path = absolute(path)?;
-        match File::open(&path) {
-            Ok(_) => {
-                let watch = LineWatch::new(&path, pattern, None)?;
-                let registered = queue
-                    .watch_file(&watch.file, Interest::Written)
-                    .map_err(|error| Error::io(format!("watch {path}"), error))?;
-                Ok(Target::Open { watch, _registered: registered })
-            }
-            Err(error) if missing(&error) => {
-                regex::bytes::Regex::new(pattern)
-                    .map_err(|error| Error::Usage(format!("invalid regular expression: {error}")))?;
-                let anchor = nearest_directory(&path)?;
-                Target::watching(queue, path, pattern, anchor)
-            }
-            Err(error) => Err(Error::io(format!("open {path}"), error)),
+        if let Some(opened) = Self::open(queue, &path, pattern)? {
+            return Ok(opened);
         }
+        regex::bytes::Regex::new(pattern)
+            .map_err(|error| Error::Usage(format!("invalid regular expression: {error}")))?;
+        let anchor = nearest_directory(&path)?;
+        Self::watching(queue, path, pattern, anchor)
     }
 
-    fn watching(queue: &Queue, path: String, pattern: &str, anchor: String) -> Result<Target> {
+    fn open(queue: &Queue, path: &str, pattern: &str) -> Result<Option<Target>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if missing(&error) => return Ok(None),
+            Err(error) => return Err(Error::io(format!("open {path}"), error)),
+        };
+        let watch = LineWatch::from_file(path, file, pattern, None)?;
         let registered = queue
-            .watch(Path::new(&anchor), true, Interest::Ancestor)
-            .map_err(|error| Error::io(format!("watch {anchor}"), error))?;
-        if Path::new(&path).exists() || nearest_directory(&path)? != anchor {
-            return Target::new(queue, &path, pattern);
+            .watch_file(&watch.file, Interest::Written)
+            .map_err(|error| Error::io(format!("watch {path}"), error))?;
+        Ok(Some(Target::Open { watch, _registered: registered }))
+    }
+
+    fn watching(queue: &Queue, path: String, pattern: &str, mut anchor: String) -> Result<Target> {
+        loop {
+            let registered = match queue.watch(Path::new(&anchor), true, Interest::Ancestor) {
+                Ok(registered) => registered,
+                Err(error) if missing(&error) => {
+                    anchor = nearest_directory(&path)?;
+                    continue;
+                }
+                Err(error) => return Err(Error::io(format!("watch {anchor}"), error)),
+            };
+            if let Some(opened) = Self::open(queue, &path, pattern)? {
+                return Ok(opened);
+            }
+            let current = nearest_directory(&path)?;
+            if current == anchor {
+                return Ok(Target::Absent { path, pattern: pattern.to_string(), _registered: registered });
+            }
+            anchor = current;
         }
-        Ok(Target::Absent { path, pattern: pattern.to_string(), anchor, _registered: registered })
     }
 
     fn matches(&mut self, queue: &Queue) -> Result<bool> {
-        if let Target::Absent { path, pattern, anchor, .. } = self {
-            let (path, pattern, anchor) = (path.clone(), pattern.clone(), anchor.clone());
-            match Target::new(queue, &path, &pattern)? {
-                opened @ Target::Open { .. } => *self = opened,
-                deeper @ Target::Absent { .. } => {
-                    if let Target::Absent { anchor: now, .. } = &deeper
-                        && *now != anchor
-                    {
-                        *self = deeper;
-                    }
-                    return Ok(false);
-                }
-            }
+        if let Target::Absent { path, pattern, .. } = self {
+            *self = Self::new(queue, path, pattern)?;
         }
         match self {
             Target::Open { watch, .. } => watch.matches(),
@@ -411,7 +421,8 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
 
     caim.set(
         "stop",
-        lua.create_function(|_, (pid, given): (i32, Option<Vec<String>>)| {
+        lua.create_function(|_, (pid, given): (Value, Option<Vec<String>>)| {
+            let pid = process_id("stop", Some(pid)).map_err(|error| mlua::Error::runtime(error.to_string()))?;
             let left = native::stop(0, &[pid], &steps(given)?, &mut std::io::stderr())
                 .map_err(|error| mlua::Error::runtime(error.to_string()))?;
             Ok(left == 0)
@@ -422,7 +433,7 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
     caim.set(
         "run",
         lua.create_function(move |_, spec: Table| {
-            let plan = run_plan(&spec)?;
+            let plan = run_plan(&spec, std::env::var("CAIM_STALL_SECONDS").ok().as_deref())?;
             let idle = plan.idle.unwrap_or(crate::progress::STALL_SECONDS);
             File::create(&plan.output)
                 .map_err(|error| mlua::Error::runtime(format!("run: {}: {error}", plan.output)))?;
@@ -508,7 +519,7 @@ fn install(lua: &Lua, shared: &Rc<RefCell<Shared>>, directory: &str) -> mlua::Re
     caim.set(
         "abs",
         lua.create_function(|_, path: String| {
-            absolute(&path).map_err(|error| mlua::Error::runtime(format!("abs: {error}")))
+            crate::waits::resolved(&path).map_err(|error| mlua::Error::runtime(format!("abs: {error}")))
         })?,
     )?;
 
@@ -685,6 +696,12 @@ fn integer(value: Option<Value>) -> Option<i32> {
     }
 }
 
+fn process_id(operation: &str, value: Option<Value>) -> Result<i32> {
+    integer(value)
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| Error::Usage(format!("{operation} needs a positive integer pid")))
+}
+
 fn text(value: Option<Value>) -> Option<String> {
     match value {
         Some(Value::String(text)) => text.to_str().ok().map(|text| text.to_string()),
@@ -759,7 +776,7 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
             };
             match kind.as_str() {
                 "exit" => {
-                    let pid = integer(values.next()).ok_or_else(|| Error::Usage("exit needs a pid".into()))?;
+                    let pid = process_id("exit", values.next())?;
                     let gone = shared.borrow().processes.exited.contains(&pid) || !queue.process(pid)?;
                     if gone {
                         let mut shared = shared.borrow_mut();
@@ -774,8 +791,10 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
                     let Some(Value::Table(list)) = values.next() else {
                         return Err(Error::Usage("first needs a list of pids".into()));
                     };
-                    let pids: Vec<i32> =
-                        list.sequence_values::<i32>().collect::<mlua::Result<_>>().map_err(lua_error)?;
+                    let pids = list
+                        .sequence_values::<Value>()
+                        .map(|value| process_id("first", Some(value.map_err(lua_error)?)))
+                        .collect::<Result<Vec<_>>>()?;
                     if pids.is_empty() {
                         return Err(Error::Usage("first needs a list of pids".into()));
                     }
@@ -789,7 +808,10 @@ fn drive(lua: &Lua, shared: &Rc<RefCell<Shared>>, main: Function) -> Result<i32>
                 "line" => {
                     let path = text(values.next()).ok_or_else(|| Error::Usage("line needs a path".into()))?;
                     let pattern = text(values.next()).ok_or_else(|| Error::Usage("line needs a pattern".into()))?;
-                    let pid = integer(values.next());
+                    let pid = match values.next() {
+                        None | Some(Value::Nil) => None,
+                        value => Some(process_id("line", value)?),
+                    };
                     if let Some(pid) = pid
                         && !shared.borrow().processes.exited.contains(&pid)
                         && !queue.process(pid)?
@@ -887,7 +909,7 @@ mod tests {
     fn plan_of(source: &str) -> mlua::Result<RunPlan> {
         let lua = Lua::new();
         let spec: Table = lua.load(source).eval()?;
-        run_plan(&spec)
+        run_plan(&spec, None)
     }
 
     struct Scratch(String);
@@ -932,6 +954,53 @@ mod tests {
         std::fs::write(&path, "ALL DONE\n").unwrap();
         assert!(!queue.wait(Some(0.0)).unwrap().is_empty(), "writing the file woke nothing");
         assert!(target.matches(&queue).unwrap());
+    }
+
+    #[test]
+    fn a_line_wait_follows_a_replacement_parent_at_the_same_path() {
+        let scratch = Scratch::new("line-replaced");
+        let parent = format!("{}/work", scratch.0);
+        let path = format!("{parent}/run.log");
+        std::fs::create_dir(&parent).unwrap();
+        let queue = Queue::new().unwrap();
+        let mut target = Target::new(&queue, &path, "^READY$").unwrap();
+        std::fs::rename(&parent, format!("{}/old", scratch.0)).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty());
+        assert!(!target.matches(&queue).unwrap());
+        assert!(queue.wait(Some(0.0)).unwrap().is_empty());
+        std::fs::write(path, "READY\n").unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty(), "the replacement parent woke nothing");
+        assert!(target.matches(&queue).unwrap());
+    }
+
+    #[test]
+    fn a_line_wait_recovers_when_its_parent_disappears_before_registration() {
+        let scratch = Scratch::new("line-parent-gone");
+        let parent = format!("{}/work", scratch.0);
+        let path = format!("{parent}/run.log");
+        std::fs::create_dir(&parent).unwrap();
+        let anchor = nearest_directory(&path).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        let queue = Queue::new().unwrap();
+        let mut target = Target::watching(&queue, path.clone(), "^READY$", anchor).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty());
+        assert!(!target.matches(&queue).unwrap());
+        std::fs::write(path, "READY\n").unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty());
+        assert!(target.matches(&queue).unwrap());
+    }
+
+    #[test]
+    fn a_run_selects_its_idle_from_the_script_then_the_task_then_the_default() {
+        let lua = Lua::new();
+        let spec: Table = lua.load(r#"return { "true", output = "run.log" }"#).eval().unwrap();
+        assert_eq!(run_plan(&spec, None).unwrap().idle, Some(180.0));
+        assert_eq!(run_plan(&spec, Some("0.25")).unwrap().idle, Some(0.25));
+        spec.set("idle", 2).unwrap();
+        assert_eq!(run_plan(&spec, Some("0.25")).unwrap().idle, Some(2.0));
+        assert_eq!(run_plan(&spec, Some("bad")).unwrap().idle, Some(2.0));
     }
 
     #[test]
