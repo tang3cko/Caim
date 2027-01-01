@@ -58,6 +58,23 @@ fn general_help_names_every_command() {
 }
 
 #[test]
+fn invalid_builtin_arguments_fail_before_loading_a_project() {
+    let dir = TempDir::new();
+    for args in [
+        &["help", "line", "run"][..],
+        &["hash", "file"],
+        &["completions", "unsupported"],
+        &["completions", "bash", "extra"],
+        &["script", "--types", "file"],
+    ] {
+        let (status, stdout, stderr) = outside(&dir, args);
+        assert_eq!(status, 64, "{args:?} {stderr}");
+        assert!(stdout.is_empty() && stderr.contains(args[0]), "{args:?} {stdout} {stderr}");
+    }
+    assert_eq!(outside(&dir, &["completions", "words"]), (0, String::new(), String::new()));
+}
+
+#[test]
 fn the_readme_documents_every_command() {
     let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
     for command in BUILTIN {

@@ -239,10 +239,15 @@ pub fn reap(pid: i32, block: bool) -> Option<i32> {
     None
 }
 
-pub fn record(path: &str, outcome: &str) {
+fn write_outcome(path: &str, text: &str) -> Result<()> {
     if !path.is_empty() {
-        let _ = fs::write(path, format!("{outcome}\n"));
+        fs::write(path, text).map_err(|error| Error::io(format!("write outcome {path}"), error))?;
     }
+    Ok(())
+}
+
+pub fn record(path: &str, outcome: &str) -> Result<()> {
+    write_outcome(path, &format!("{outcome}\n"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -424,9 +429,7 @@ pub fn supervise_on(clock: &mut dyn Clock, plan: &RunPlan, report: Report<'_>) -
 pub fn run(plan: &RunPlan) -> Result<i32> {
     let mut stdout = io::stdout();
     let idle = plan.idle.unwrap_or_default();
-    if !plan.outcome.is_empty() {
-        let _ = fs::write(&plan.outcome, "");
-    }
+    write_outcome(&plan.outcome, "")?;
     let ended = supervise(
         plan,
         Report {
@@ -444,11 +447,11 @@ pub fn run(plan: &RunPlan) -> Result<i32> {
         Ok(ended) => ended,
         Err(error) => {
             let status = if matches!(error, Error::Usage(_)) { crate::error::USAGE } else { crate::error::FAILED };
-            record(&plan.outcome, &format!("unavailable status={status}"));
+            record(&plan.outcome, &format!("unavailable status={status}"))?;
             return Err(error);
         }
     };
-    record(&plan.outcome, &ended.describe());
+    record(&plan.outcome, &ended.describe())?;
     Ok(match ended {
         Ended::Exit(_) => 0,
         Ended::Stall(_) => crate::error::STALLED,
