@@ -246,7 +246,7 @@ fn steps(given: Option<Vec<String>>) -> mlua::Result<Vec<StopStep>> {
 
 enum Target {
     Open { watch: LineWatch, _registered: Watch },
-    Absent { path: String, pattern: String, anchor: String, _registered: Watch },
+    Absent { path: String, pattern: String, _registered: Watch },
 }
 
 enum Wait {
@@ -289,48 +289,52 @@ fn nearest_directory(path: &str) -> Result<String> {
 impl Target {
     fn new(queue: &Queue, path: &str, pattern: &str) -> Result<Target> {
         let path = absolute(path)?;
-        match File::open(&path) {
-            Ok(_) => {
-                let watch = LineWatch::new(&path, pattern, None)?;
-                let registered = queue
-                    .watch_file(&watch.file, Interest::Written)
-                    .map_err(|error| Error::io(format!("watch {path}"), error))?;
-                Ok(Target::Open { watch, _registered: registered })
-            }
-            Err(error) if missing(&error) => {
-                regex::bytes::Regex::new(pattern)
-                    .map_err(|error| Error::Usage(format!("invalid regular expression: {error}")))?;
-                let anchor = nearest_directory(&path)?;
-                Target::watching(queue, path, pattern, anchor)
-            }
-            Err(error) => Err(Error::io(format!("open {path}"), error)),
+        if let Some(opened) = Self::open(queue, &path, pattern)? {
+            return Ok(opened);
         }
+        regex::bytes::Regex::new(pattern)
+            .map_err(|error| Error::Usage(format!("invalid regular expression: {error}")))?;
+        let anchor = nearest_directory(&path)?;
+        Self::watching(queue, path, pattern, anchor)
     }
 
-    fn watching(queue: &Queue, path: String, pattern: &str, anchor: String) -> Result<Target> {
+    fn open(queue: &Queue, path: &str, pattern: &str) -> Result<Option<Target>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if missing(&error) => return Ok(None),
+            Err(error) => return Err(Error::io(format!("open {path}"), error)),
+        };
+        let watch = LineWatch::from_file(path, file, pattern, None)?;
         let registered = queue
-            .watch(Path::new(&anchor), true, Interest::Ancestor)
-            .map_err(|error| Error::io(format!("watch {anchor}"), error))?;
-        if Path::new(&path).exists() || nearest_directory(&path)? != anchor {
-            return Target::new(queue, &path, pattern);
+            .watch_file(&watch.file, Interest::Written)
+            .map_err(|error| Error::io(format!("watch {path}"), error))?;
+        Ok(Some(Target::Open { watch, _registered: registered }))
+    }
+
+    fn watching(queue: &Queue, path: String, pattern: &str, mut anchor: String) -> Result<Target> {
+        loop {
+            let registered = match queue.watch(Path::new(&anchor), true, Interest::Ancestor) {
+                Ok(registered) => registered,
+                Err(error) if missing(&error) => {
+                    anchor = nearest_directory(&path)?;
+                    continue;
+                }
+                Err(error) => return Err(Error::io(format!("watch {anchor}"), error)),
+            };
+            if let Some(opened) = Self::open(queue, &path, pattern)? {
+                return Ok(opened);
+            }
+            let current = nearest_directory(&path)?;
+            if current == anchor {
+                return Ok(Target::Absent { path, pattern: pattern.to_string(), _registered: registered });
+            }
+            anchor = current;
         }
-        Ok(Target::Absent { path, pattern: pattern.to_string(), anchor, _registered: registered })
     }
 
     fn matches(&mut self, queue: &Queue) -> Result<bool> {
-        if let Target::Absent { path, pattern, anchor, .. } = self {
-            let (path, pattern, anchor) = (path.clone(), pattern.clone(), anchor.clone());
-            match Target::new(queue, &path, &pattern)? {
-                opened @ Target::Open { .. } => *self = opened,
-                deeper @ Target::Absent { .. } => {
-                    if let Target::Absent { anchor: now, .. } = &deeper
-                        && *now != anchor
-                    {
-                        *self = deeper;
-                    }
-                    return Ok(false);
-                }
-            }
+        if let Target::Absent { path, pattern, .. } = self {
+            *self = Self::new(queue, path, pattern)?;
         }
         match self {
             Target::Open { watch, .. } => watch.matches(),
@@ -949,6 +953,42 @@ mod tests {
         let mut target = Target::watching(&queue, path.clone(), "^ALL DONE", anchor).unwrap();
         std::fs::write(&path, "ALL DONE\n").unwrap();
         assert!(!queue.wait(Some(0.0)).unwrap().is_empty(), "writing the file woke nothing");
+        assert!(target.matches(&queue).unwrap());
+    }
+
+    #[test]
+    fn a_line_wait_follows_a_replacement_parent_at_the_same_path() {
+        let scratch = Scratch::new("line-replaced");
+        let parent = format!("{}/work", scratch.0);
+        let path = format!("{parent}/run.log");
+        std::fs::create_dir(&parent).unwrap();
+        let queue = Queue::new().unwrap();
+        let mut target = Target::new(&queue, &path, "^READY$").unwrap();
+        std::fs::rename(&parent, format!("{}/old", scratch.0)).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty());
+        assert!(!target.matches(&queue).unwrap());
+        assert!(queue.wait(Some(0.0)).unwrap().is_empty());
+        std::fs::write(path, "READY\n").unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty(), "the replacement parent woke nothing");
+        assert!(target.matches(&queue).unwrap());
+    }
+
+    #[test]
+    fn a_line_wait_recovers_when_its_parent_disappears_before_registration() {
+        let scratch = Scratch::new("line-parent-gone");
+        let parent = format!("{}/work", scratch.0);
+        let path = format!("{parent}/run.log");
+        std::fs::create_dir(&parent).unwrap();
+        let anchor = nearest_directory(&path).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        let queue = Queue::new().unwrap();
+        let mut target = Target::watching(&queue, path.clone(), "^READY$", anchor).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty());
+        assert!(!target.matches(&queue).unwrap());
+        std::fs::write(path, "READY\n").unwrap();
+        assert!(!queue.wait(Some(0.0)).unwrap().is_empty());
         assert!(target.matches(&queue).unwrap());
     }
 
